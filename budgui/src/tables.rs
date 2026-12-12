@@ -22,7 +22,11 @@ pub fn anc_name(mask: u32) -> String {
 }
 
 /// Feature switch ids to poll at init (Air8 Pro models.json statusQuery).
-pub const STATUS_QUERY_IDS: [u8; 8] = [0x05, 0x04, 0x06, 0x09, 0x0B, 0x11, 0x18, 0x1B];
+pub const STATUS_QUERY_IDS: [u8; 14] = [
+    0x05, 0x04, 0x06, 0x09, 0x0B, 0x11, 0x18, 0x1B, // Air8 Pro statusQuery (init order)
+    0x07, 0x0C, 0x1A, 0x26, 0x3B, // appended: party, pers-ANC, wind, phone-find, head-gestures
+    0x1D, // appended: bass / dynamic sound (band levels via 0x041B sliders)
+];
 
 /// Power-saving candidates: these reboot the buds (~12 s link loss).
 pub const DANGEROUS_SWITCHES: [u8; 2] = [0x05, 0x17];
@@ -32,11 +36,11 @@ pub fn switch_name(id: u8) -> &'static str {
         0x04 => "Автопауза",
         0x05 => "Энергосбережение",
         0x06 => "Игровой режим",
-        0x07 => "Вечеринка (party mode)",
+        0x07 => "Вечеринка",
         0x08 => "Автоответ на вызов",
         0x09 => "Усиление голоса",
         0x0B => "Профиль слуха",
-        0x0C => "Персональный ANC применён",
+        0x0C => "Персональный ANC",
         0x0F => "Дзен-режим",
         0x11 => "Двойное подключение",
         0x13 => "Запись звука",
@@ -46,7 +50,7 @@ pub fn switch_name(id: u8) -> &'static str {
         0x1A => "Подавление шума ветра",
         0x1B => "Пространственный звук",
         0x1C => "Умная громкость",
-        0x1D => "BassWave / усиление басов",
+        0x1D => "Бас / Динамический звук",
         0x1E => "Сбор логов",
         0x21 => "Игровой эквалайзер",
         0x26 => "Поиск телефона",
@@ -70,6 +74,7 @@ pub fn switch_note(id: u8) -> Option<&'static str> {
         0x05 => Some("realme Link показывает его здесь; APK: setPowerSavingMode"),
         0x17 => Some("публ. док; перезагружает наушники ~12 с"),
         0x18 => Some("с ПК без LDAC/LHDC вероятен статус 02"),
+        0x1D => Some("уровни полос — команда 0x041B (см. слайдеры)"),
         _ => None,
     }
 }
@@ -80,11 +85,17 @@ pub fn switch_desc(id: u8) -> &'static str {
         0x04 => "Ставит музыку на паузу, когда вынимаете наушник",
         0x05 | 0x17 => "Экономит заряд ценой части функций (наушники перезагрузятся)",
         0x06 => "Меньше задержка звука в играх",
+        0x07 => "Объединяет наушники для общей музыки",
         0x09 => "Голос собеседника чётче в звонках",
         0x0B => "Индивидуальная настройка звука под особенности слуха",
+        0x0C => "Индивидуальная калибровка шумоподавления",
         0x11 => "Одновременно телефон и ПК",
         0x18 => "Высокобитрейтный кодек (LDAC); на ПК может отклоняться",
+        0x1A => "Меньше шума ветра в микрофоне",
         0x1B => "Объёмное звучание",
+        0x26 => "Искать телефон кнопкой на наушниках",
+        0x3B => "Кивки и повороты головы для управления звонками",
+        0x1D => "Басы глубже и мощнее",
         _ => "Настройка наушников",
     }
 }
@@ -275,6 +286,14 @@ pub fn side_name(side: u8) -> String {
     }
 }
 
+pub fn btn_name(b: u8) -> String {
+    match b {
+        1 => "осн".into(),
+        6 => "звонок".into(),
+        _ => format!("{b:02X}"),
+    }
+}
+
 pub fn part_name(part: u8) -> &'static str {
     match part {
         1 => "L",
@@ -319,6 +338,17 @@ pub fn fmt_firmware(triples: &[(u8, u8, String)]) -> String {
     out.join("  ")
 }
 
+/// Use-time raw value -> "H:MM". Presumed seconds; a value above 10^7 is
+/// treated as minutes (sanity: 10^7 s ≈ 116 days, implausible for buds).
+pub fn fmt_use_time(v: u32) -> String {
+    let secs = if v > 10_000_000 {
+        (v as u64) * 60
+    } else {
+        v as u64
+    };
+    format!("{}:{:02}", secs / 3600, (secs % 3600) / 60)
+}
+
 /// Decode a push event body (0x0204 payload[1..]) into a readable string.
 /// Port of decode_push from opo_client.py.
 pub fn decode_push(code: u8, body: &[u8]) -> String {
@@ -340,7 +370,8 @@ pub fn decode_push(code: u8, body: &[u8]) -> String {
             parts.join(" ")
         }
         0x02 => {
-            // wear: [count, (part, state)...]
+            // wear: [count, (part, state)...] — StatusInfo flags (§8):
+            // inBox=(f&1)==0, inEar=(f&2)!=0, caseLid=(f&4)==0 (wear_state_name).
             let mut parts = Vec::new();
             if !body.is_empty() {
                 let n = body[0];
@@ -349,11 +380,11 @@ pub fn decode_push(code: u8, body: &[u8]) -> String {
                         let part = body[1 + 2 * i];
                         let st = body[2 + 2 * i];
                         let name = wear_state_name(st).unwrap_or("?");
-                        parts.push(format!("{}={}", part_name(part), name));
+                        parts.push(format!("{} {}", part_name(part), name));
                     }
                 }
             }
-            parts.join(" ")
+            parts.join(" · ")
         }
         0x03 => {
             // ANC: [action, type, value...]
@@ -373,22 +404,30 @@ pub fn decode_push(code: u8, body: &[u8]) -> String {
                 String::new()
             }
         }
+        0x08 => {
+            // hearing protect: [kind(2/4), value] (§6, n() 244-262)
+            if body.len() >= 2 {
+                format!("Защита слуха: тип {}, значение {}", body[0], body[1])
+            } else {
+                String::new()
+            }
+        }
         0xF1 => {
-            // gesture: [side, btn, act, fn, scene, opts...]
+            // gesture: [side, btn, act, fn, scene, opts...] — human line
+            // «Касание: L, двойное → игровой режим»; unknown fn -> hex.
             if body.len() >= 5 {
-                let (side, btn, act, f, scene) = (body[0], body[1], body[2], body[3], body[4]);
-                let mut s = format!(
-                    "{}/{} {} fn={:02X}({}) сцена={}",
-                    side_name(side),
-                    btn,
-                    act_name(act),
-                    f,
-                    fn_name(f),
-                    scene
-                );
-                if body.len() > 5 {
-                    s.push_str(&format!(" opts={}", hex(&body[5..])));
+                let (side, btn, act, f) = (body[0], body[1], body[2], body[3]);
+                let mut s = format!("Касание: {}", side_name(side));
+                if btn == 0x06 {
+                    s.push_str(", звонок");
                 }
+                let fname = fn_name(f);
+                let fname = if fname == "?" {
+                    format!("0x{f:02X}")
+                } else {
+                    fname.to_string()
+                };
+                s.push_str(&format!(", {} → {}", act_name(act), fname));
                 s
             } else {
                 String::new()
@@ -425,16 +464,40 @@ mod tests {
 
     #[test]
     fn decode_push_wear() {
-        assert_eq!(decode_push(0x02, &[0x01, 0x01, 0x03]), "L=в ухе");
+        assert_eq!(decode_push(0x02, &[0x01, 0x01, 0x03]), "L в ухе");
+        // two devices joined with ·
+        assert_eq!(
+            decode_push(0x02, &[0x02, 0x01, 0x03, 0x02, 0x00]),
+            "L в ухе · R в кейсе (крышка закрыта)"
+        );
     }
 
     #[test]
     fn decode_push_gesture() {
-        // F1: side L, btn main, act single, fn play/pause, scene 1
-        let s = decode_push(0xF1, &[0x01, 0x01, 0x01, 0x01, 0x01]);
-        assert!(s.contains("L/1"), "{s}");
-        assert!(s.contains("одиночное"), "{s}");
-        assert!(s.contains("плей/пауза"), "{s}");
+        // F1: side L, btn main, act double, fn game mode, scene 1
+        assert_eq!(
+            decode_push(0xF1, &[0x01, 0x01, 0x02, 0x11, 0x01]),
+            "Касание: L, двойное → игровой режим"
+        );
+        // call-button marker; unknown fn -> hex
+        let s = decode_push(0xF1, &[0x02, 0x06, 0x01, 0x7F, 0x01]);
+        assert!(s.contains("R, звонок, одиночное"), "{s}");
+        assert!(s.contains("0x7F"), "{s}");
+    }
+
+    #[test]
+    fn decode_push_hearing_protect() {
+        assert_eq!(decode_push(0x08, &[0x02, 0x05]), "Защита слуха: тип 2, значение 5");
+        assert_eq!(decode_push(0x08, &[0x02]), "");
+    }
+
+    #[test]
+    fn fmt_use_time_forms() {
+        assert_eq!(fmt_use_time(4980), "1:23");
+        assert_eq!(fmt_use_time(3599), "0:59");
+        assert_eq!(fmt_use_time(7385), "2:03");
+        // > 10^7 → treated as minutes
+        assert!(fmt_use_time(10_000_001).starts_with("1666"));
     }
 
     #[test]

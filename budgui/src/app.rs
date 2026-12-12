@@ -147,6 +147,33 @@ pub struct BudApp {
     eq_pending_at: Option<Instant>,
     spatial_pending_at: Option<Instant>,
     switch_pending_at: HashMap<u8, Instant>,
+    // batch 2: find-buds toggle, auto-off timer, bass sliders, high volume,
+    // spatial-mode radios — same pending/watchdog/mirror pattern as above.
+    spatial_mode_sel: u8,
+    spatial_mode_pending: Option<u8>,
+    spatial_mode_pending_at: Option<Instant>,
+    find_buds_on: bool,
+    find_buds_pending: Option<bool>,
+    find_buds_pending_at: Option<Instant>,
+    auto_off_sel: u8,
+    auto_off_pending: Option<u8>,
+    auto_off_pending_at: Option<Instant>,
+    high_vol_pending: Option<bool>,
+    high_vol_pending_at: Option<Instant>,
+    bass_levels: [i8; 3],
+    bass_pending: Option<(u8, i8)>,
+    bass_pending_at: Option<Instant>,
+    // batch 3: gesture editor (local edits until «Сохранить жесты»), custom
+    // EQ editor — same pending/watchdog/mirror pattern as above.
+    gestures_edit: Vec<(u8, u8, u8, u8)>,
+    gestures_dirty: bool,
+    gestures_pending: Option<bool>,
+    gestures_pending_at: Option<Instant>,
+    custom_eq_sel: Option<usize>, // index into st.custom_eqs loaded into the editor
+    custom_eq_name: String,
+    custom_eq_bands: [i8; 6], // gains for 62/250/1k/4k/8k/16k Hz
+    custom_eq_pending: Option<bool>,
+    custom_eq_pending_at: Option<Instant>,
 
     show_danger_dialog: bool,
     show_danger: bool,
@@ -231,6 +258,29 @@ impl BudApp {
             eq_pending_at: None,
             spatial_pending_at: None,
             switch_pending_at: HashMap::new(),
+            spatial_mode_sel: 0,
+            spatial_mode_pending: None,
+            spatial_mode_pending_at: None,
+            find_buds_on: false,
+            find_buds_pending: None,
+            find_buds_pending_at: None,
+            auto_off_sel: 15,
+            auto_off_pending: None,
+            auto_off_pending_at: None,
+            high_vol_pending: None,
+            high_vol_pending_at: None,
+            bass_levels: [0; 3],
+            bass_pending: None,
+            bass_pending_at: None,
+            gestures_edit: Vec::new(),
+            gestures_dirty: false,
+            gestures_pending: None,
+            gestures_pending_at: None,
+            custom_eq_sel: None,
+            custom_eq_name: String::new(),
+            custom_eq_bands: [0; 6],
+            custom_eq_pending: None,
+            custom_eq_pending_at: None,
             show_danger_dialog: false,
             show_danger: false,
             tab: Tab::Buds,
@@ -285,6 +335,48 @@ impl BudApp {
                     self.spatial_pending = None;
                     self.spatial_pending_at = None;
                 }
+                TaskKind::FindBuds => {
+                    eprintln!("[budgui] TaskDone FindBuds — pending снят");
+                    if let Some(target) = self.find_buds_pending.take() {
+                        self.find_buds_on = target;
+                    }
+                    self.find_buds_pending_at = None;
+                }
+                TaskKind::AutoOff => {
+                    eprintln!("[budgui] TaskDone AutoOff — pending снят");
+                    self.auto_off_pending = None;
+                    self.auto_off_pending_at = None;
+                }
+                TaskKind::Bass => {
+                    eprintln!("[budgui] TaskDone Bass — pending снят");
+                    self.bass_pending = None;
+                    self.bass_pending_at = None;
+                }
+                TaskKind::HighVol => {
+                    eprintln!("[budgui] TaskDone HighVol — pending снят");
+                    self.high_vol_pending = None;
+                    self.high_vol_pending_at = None;
+                }
+                TaskKind::SpatialMode => {
+                    eprintln!("[budgui] TaskDone SpatialMode — pending снят");
+                    self.spatial_mode_pending = None;
+                    self.spatial_mode_pending_at = None;
+                }
+                TaskKind::Gestures => {
+                    eprintln!("[budgui] TaskDone Gestures — pending снят");
+                    self.gestures_pending = None;
+                    self.gestures_pending_at = None;
+                    // the task verified the write against 0x0108 — the mirror
+                    // may now follow the (verified) device table again
+                    self.gestures_dirty = false;
+                }
+                TaskKind::CustomEq => {
+                    eprintln!("[budgui] TaskDone CustomEq — pending снят");
+                    self.custom_eq_pending = None;
+                    self.custom_eq_pending_at = None;
+                    // the task re-read 0x0122 — an index selection is stale
+                    self.custom_eq_sel = None;
+                }
                 TaskKind::Init | TaskKind::Refresh => {}
             },
         }
@@ -314,13 +406,18 @@ impl BudApp {
             st.anc_mask = None;
             st.eq_id = None;
             st.spatial_type = None;
+            st.auto_off = None;
+            st.high_vol = None;
+            st.bass_bands = None;
+            st.use_time.clear();
             st.switches.clear();
             st.product_id = None;
             st.bitmap.clear();
             st.offered_codes.clear();
             st.firmware.clear();
             st.firmware_raw = String::new();
-            st.gestures_raw.clear();
+            st.gestures.clear();
+            st.custom_eqs.clear();
             st.notes.clear();
             st.error = None;
             st.anc_error = None;
@@ -336,6 +433,29 @@ impl BudApp {
         self.spatial_pending_at = None;
         self.switch_pending.clear();
         self.switch_pending_at.clear();
+        self.spatial_mode_sel = 0;
+        self.spatial_mode_pending = None;
+        self.spatial_mode_pending_at = None;
+        self.find_buds_on = false;
+        self.find_buds_pending = None;
+        self.find_buds_pending_at = None;
+        self.auto_off_sel = 15;
+        self.auto_off_pending = None;
+        self.auto_off_pending_at = None;
+        self.high_vol_pending = None;
+        self.high_vol_pending_at = None;
+        self.bass_levels = [0; 3];
+        self.bass_pending = None;
+        self.bass_pending_at = None;
+        self.gestures_edit.clear();
+        self.gestures_dirty = false;
+        self.gestures_pending = None;
+        self.gestures_pending_at = None;
+        self.custom_eq_sel = None;
+        self.custom_eq_name = String::new();
+        self.custom_eq_bands = [0; 6];
+        self.custom_eq_pending = None;
+        self.custom_eq_pending_at = None;
     }
 
     /// Spawns a session task; returns false when the session is gone — the
@@ -368,6 +488,36 @@ impl BudApp {
         // inverted the rule and froze the mirror at its initial value.
         follow_device(&mut self.anc_choice, self.anc_pending.is_some(), anc);
         follow_device(&mut self.eq_choice, self.eq_pending.is_some(), st.eq_id);
+        follow_device(
+            &mut self.spatial_mode_sel,
+            self.spatial_mode_pending.is_some(),
+            st.spatial_type,
+        );
+        follow_device(
+            &mut self.auto_off_sel,
+            self.auto_off_pending.is_some(),
+            st.auto_off,
+        );
+        // bass sliders: follow the device per band while no write is pending
+        for i in 0..3 {
+            let band = (i + 1) as u8;
+            let frozen = self.bass_pending.map_or(false, |(pb, _)| pb == band);
+            if !frozen {
+                if let Some(dev) = st
+                    .bass_bands
+                    .as_ref()
+                    .and_then(|b| b.iter().find(|(bd, _)| *bd == band))
+                    .map(|(_, l)| *l)
+                {
+                    self.bass_levels[i] = dev;
+                }
+            }
+        }
+        // gestures: follow the device table while no write is pending and the
+        // user has no local edits («Сохранить жесты» / «Отмена» manage this).
+        if self.gestures_pending.is_none() && !self.gestures_dirty {
+            self.gestures_edit = st.gestures.clone();
+        }
     }
 
     /// Watchdog (hole c): if a write's TaskDone never arrives (lost event,
@@ -410,6 +560,90 @@ impl BudApp {
             );
             self.spatial_pending = None;
             self.spatial_pending_at = None;
+        }
+        if pending_stale(self.find_buds_pending_at, now, STALE_PENDING) {
+            eprintln!(
+                "[budgui] watchdog: FindBuds pending завис >{} с — сброшен",
+                STALE_PENDING.as_secs()
+            );
+            self.push_log(
+                LogLevel::Warn,
+                "Поиск наушников: зависшая запись сброшена (нет подтверждения от сессии)",
+            );
+            self.find_buds_pending = None;
+            self.find_buds_pending_at = None;
+        }
+        if pending_stale(self.auto_off_pending_at, now, STALE_PENDING) {
+            eprintln!(
+                "[budgui] watchdog: AutoOff pending завис >{} с — сброшен",
+                STALE_PENDING.as_secs()
+            );
+            self.push_log(
+                LogLevel::Warn,
+                "Автоотключение: зависшая запись сброшена (нет подтверждения от сессии)",
+            );
+            self.auto_off_pending = None;
+            self.auto_off_pending_at = None;
+        }
+        if pending_stale(self.bass_pending_at, now, STALE_PENDING) {
+            eprintln!(
+                "[budgui] watchdog: Bass pending завис >{} с — сброшен",
+                STALE_PENDING.as_secs()
+            );
+            self.push_log(
+                LogLevel::Warn,
+                "Бас: зависшая запись сброшена (нет подтверждения от сессии)",
+            );
+            self.bass_pending = None;
+            self.bass_pending_at = None;
+        }
+        if pending_stale(self.high_vol_pending_at, now, STALE_PENDING) {
+            eprintln!(
+                "[budgui] watchdog: HighVol pending завис >{} с — сброшен",
+                STALE_PENDING.as_secs()
+            );
+            self.push_log(
+                LogLevel::Warn,
+                "Высокая громкость: зависшая запись сброшена (нет подтверждения от сессии)",
+            );
+            self.high_vol_pending = None;
+            self.high_vol_pending_at = None;
+        }
+        if pending_stale(self.spatial_mode_pending_at, now, STALE_PENDING) {
+            eprintln!(
+                "[budgui] watchdog: SpatialMode pending завис >{} с — сброшен",
+                STALE_PENDING.as_secs()
+            );
+            self.push_log(
+                LogLevel::Warn,
+                "3D-звук (режимы): зависшая запись сброшена (нет подтверждения от сессии)",
+            );
+            self.spatial_mode_pending = None;
+            self.spatial_mode_pending_at = None;
+        }
+        if pending_stale(self.gestures_pending_at, now, STALE_PENDING) {
+            eprintln!(
+                "[budgui] watchdog: Gestures pending завис >{} с — сброшен",
+                STALE_PENDING.as_secs()
+            );
+            self.push_log(
+                LogLevel::Warn,
+                "Жесты: зависшая запись сброшена (нет подтверждения от сессии)",
+            );
+            self.gestures_pending = None;
+            self.gestures_pending_at = None;
+        }
+        if pending_stale(self.custom_eq_pending_at, now, STALE_PENDING) {
+            eprintln!(
+                "[budgui] watchdog: CustomEq pending завис >{} с — сброшен",
+                STALE_PENDING.as_secs()
+            );
+            self.push_log(
+                LogLevel::Warn,
+                "Свой EQ: зависшая запись сброшена (нет подтверждения от сессии)",
+            );
+            self.custom_eq_pending = None;
+            self.custom_eq_pending_at = None;
         }
         let stale: Vec<u8> = self
             .switch_pending_at
@@ -454,6 +688,22 @@ impl BudApp {
                 self.spatial_pending_at = None;
                 self.switch_pending.clear();
                 self.switch_pending_at.clear();
+                self.spatial_mode_pending = None;
+                self.spatial_mode_pending_at = None;
+                self.find_buds_pending = None;
+                self.find_buds_pending_at = None;
+                self.find_buds_on = false;
+                self.auto_off_pending = None;
+                self.auto_off_pending_at = None;
+                self.high_vol_pending = None;
+                self.high_vol_pending_at = None;
+                self.bass_pending = None;
+                self.bass_pending_at = None;
+                self.gestures_pending = None;
+                self.gestures_pending_at = None;
+                self.gestures_dirty = false;
+                self.custom_eq_pending = None;
+                self.custom_eq_pending_at = None;
             }
             Err(e) => {
                 eprintln!("[budgui] не удалось открыть {port}: {e}");
@@ -688,7 +938,16 @@ impl BudApp {
             ui.horizontal(|ui| {
                 ui.heading("Эквалайзер");
                 let cur = match st.eq_id {
-                    Some(id) => format!("· текущий: {}", tables::eq_name(id)),
+                Some(id) => {
+                    // custom-EQ ids resolve to their name, built-ins via eq_name
+                    let name = st
+                        .custom_eqs
+                        .iter()
+                        .find(|e| e.eq_id == id)
+                        .map(|e| e.name.clone())
+                        .unwrap_or_else(|| tables::eq_name(id));
+                    format!("· текущий: {name}")
+                }
                     None => "· неизвестен".to_string(),
                 };
                 ui.label(egui::RichText::new(cur).color(DIM).small());
@@ -719,6 +978,192 @@ impl BudApp {
             if let Some(err) = &st.eq_error {
                 ui.colored_label(RED, err.as_str());
             }
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(4.0);
+            // Custom EQ: list (0x0122), editor (6 bands 62/250/1k/4k/8k/16k Hz,
+            // ±6 dB), write 0x0418 (01=add / 02=save / 03=delete), apply via the
+            // existing 0x0406 machinery (task_set_eq). The 0x0418 min/max bytes are
+            // undocumented — the ±6 dB band range is sent (task logs it); the APK
+            // doc questions `05=delete?` — unverified, QuickBuds form used.
+            ui.horizontal(|ui| {
+                ui.heading("Свой EQ");
+                if self.custom_eq_pending.is_some() {
+                    ui.label(egui::RichText::new("· запись…").color(DIM).small());
+                }
+            });
+            if st.custom_eqs.is_empty() {
+                ui.label(
+                    egui::RichText::new("пользовательских пресетов нет — создайте ниже")
+                        .color(DIM)
+                        .small(),
+                );
+            } else {
+                for (i, eq) in st.custom_eqs.iter().enumerate() {
+                    let (eq_id, eq_name) = (eq.eq_id, eq.name.clone());
+                    ui.horizontal(|ui| {
+                        if ui
+                            .selectable_label(self.custom_eq_sel == Some(i), &eq_name)
+                            .clicked()
+                        {
+                            // load into the local editor — no device write yet
+                            self.custom_eq_sel = Some(i);
+                            self.custom_eq_name = eq_name.clone();
+                            for k in 0..6 {
+                                self.custom_eq_bands[k] =
+                                    eq.bands.get(k).map(|(_, g)| *g).unwrap_or(0);
+                            }
+                        }
+                        ui.label(egui::RichText::new(format!("id {eq_id}")).color(DIM).small());
+                        let resp = ui
+                            .add_enabled(
+                                self.custom_eq_pending.is_none()
+                                    && !st.busy
+                                    && st.eq_id != Some(eq_id),
+                                |ui: &mut egui::Ui| {
+                                    ui.small_button("Применить")
+                                        .on_hover_text("0x0406: сделать этот пресет текущим")
+                                },
+                            )
+                            .on_disabled_hover_text("Операция выполняется…");
+                        if resp.clicked()
+                            && self
+                                .spawn_task(move |core, tx| session::task_set_eq(core, tx, eq_id))
+                        {
+                            self.eq_pending = Some(eq_id);
+                            self.eq_pending_at = Some(Instant::now());
+                            eprintln!("[budgui] EQ apply (custom) pending: id {eq_id}");
+                        }
+                        let resp = ui
+                            .add_enabled(
+                                self.custom_eq_pending.is_none() && !st.busy,
+                                |ui: &mut egui::Ui| {
+                                    ui.small_button("Удалить")
+                                        .on_hover_text("0x0418 [03 …]: удалить пресет с устройства")
+                                },
+                            )
+                            .on_disabled_hover_text("Операция выполняется…");
+                        if resp.clicked() {
+                            let name = eq_name.clone();
+                            if self.spawn_task(move |core, tx| {
+                                session::task_custom_eq(core, tx, 0x03, eq_id, name, Vec::new())
+                            }) {
+                                self.custom_eq_pending = Some(true);
+                                self.custom_eq_pending_at = Some(Instant::now());
+                                eprintln!("[budgui] custom EQ delete pending: id {eq_id}");
+                            }
+                        }
+                    });
+                }
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label("Имя пресета");
+                ui.text_edit_singleline(&mut self.custom_eq_name);
+                if self.custom_eq_sel.is_some() && ui.small_button("Новый").clicked() {
+                    // start a fresh preset: drop the selection and the editor
+                    self.custom_eq_sel = None;
+                    self.custom_eq_name = String::new();
+                    self.custom_eq_bands = [0; 6];
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                for i in 0..6usize {
+                    let freq = codec::CUSTOM_EQ_FREQS[i];
+                    let label = if freq >= 1000 {
+                        format!("{} кГц", freq / 1000)
+                    } else {
+                        format!("{freq} Гц")
+                    };
+                    ui.add_enabled(
+                        self.custom_eq_pending.is_none() && !st.busy,
+                        |ui: &mut egui::Ui| {
+                            ui.add(
+                                egui::Slider::new(&mut self.custom_eq_bands[i], -6..=6)
+                                    .text(label.as_str()),
+                            )
+                            .on_hover_text(
+                                "Усиление полосы, ±6 дБ; запись: команда 0x0418 («Сохранить»)",
+                            )
+                        },
+                    );
+                }
+            });
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                let name_ok = !self.custom_eq_name.trim().is_empty();
+                let resp = ui
+                    .add_enabled(
+                        self.custom_eq_pending.is_none() && !st.busy && name_ok,
+                        |ui: &mut egui::Ui| {
+                            ui.button("Сохранить").on_hover_text(
+                                "0x0418: добавить (01) новый пресет или сохранить (02) выбранный",
+                            )
+                        },
+                    )
+                    .on_disabled_hover_text(if name_ok {
+                        "Операция выполняется…"
+                    } else {
+                        "Укажите имя пресета"
+                    });
+                if resp.clicked() {
+                    // selected preset → save (02, its id); otherwise → add (01,
+                    // id = max(existing)+1, or 4 — undocumented, sane default).
+                    let sel = self.custom_eq_sel.and_then(|i| st.custom_eqs.get(i));
+                    let (act, eq_id) = match sel {
+                        Some(e) => (0x02u8, e.eq_id),
+                        None => (
+                            0x01u8,
+                            st.custom_eqs
+                                .iter()
+                                .map(|e| e.eq_id)
+                                .max()
+                                .map(|m| m.saturating_add(1))
+                                .unwrap_or(4),
+                        ),
+                    };
+                    let bands: Vec<(u16, i8)> = codec::CUSTOM_EQ_FREQS
+                        .iter()
+                        .zip(self.custom_eq_bands.iter())
+                        .map(|(&f, &g)| (f, g))
+                        .collect();
+                    let name = self.custom_eq_name.trim().to_string();
+                    if self.spawn_task(move |core, tx| {
+                        session::task_custom_eq(core, tx, act, eq_id, name, bands)
+                    }) {
+                        self.custom_eq_pending = Some(true);
+                        self.custom_eq_pending_at = Some(Instant::now());
+                        eprintln!("[budgui] custom EQ save pending: act {act:02X} eqId {eq_id}");
+                    }
+                }
+            });
+        });
+        ui.add_space(8.0);
+
+        // Find-my-earbuds (0x0400 [01/00]): toggle — the buds play a sound so
+        // they can be located. Not a danger switch: worst case, noise.
+        ui.horizontal(|ui| {
+            let label = if self.find_buds_on {
+                "Остановить звук"
+            } else {
+                "Найти наушники"
+            };
+            let resp = ui.add_enabled(self.find_buds_pending.is_none() && !st.busy, |ui: &mut egui::Ui| {
+                ui.button(label)
+                    .on_hover_text("Команда 0x0400: наушники издают звук, чтобы их найти")
+            })
+            .on_disabled_hover_text("Операция выполняется…");
+            if resp.clicked() {
+                let target = !self.find_buds_on;
+                if self.spawn_task(move |core, tx| session::task_find_buds(core, tx, target)) {
+                    self.find_buds_pending = Some(target);
+                    self.find_buds_pending_at = Some(Instant::now());
+                    eprintln!("[budgui] findbuds pending: {target}");
+                }
+            }
+            if self.find_buds_pending.is_some() {
+                ui.label(egui::RichText::new("· отправка…").color(DIM).small());
+            }
         });
         ui.add_space(8.0);
 
@@ -737,42 +1182,84 @@ impl BudApp {
             );
             ui.add_space(4.0);
             // Spatial (0x1B) — a regular row here (deduped from the former
-            // dedicated section): own pending flag (spatial_pending, never
-            // switch_pending); state falls back to st.switches[0x1B] when
-            // spatial_type is unknown. First in the list (user request).
+            // dedicated section): three modes via 0x0422 when 0x012A answers
+            // (spatial_type known), else the on/off pill on feature 1B with
+            // task_set_spatial's fallback. Own pending flags (spatial_pending
+            // for the pill, spatial_mode_pending for the radios); first in the
+            // list (user request).
             {
-                let cur = st
-                    .spatial_type
-                    .map(|t| t != 0)
-                    .or_else(|| st.switches.get(&0x1B).map(|v| *v != 0))
-                    .unwrap_or(false);
-                let shown = self.spatial_pending.unwrap_or(cur);
-                let state = if shown { "вкл" } else { "выкл" };
-                let tip = tables::switch_tooltip(0x1B);
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(tables::switch_name(0x1B));
-                        ui.label(egui::RichText::new(tables::switch_desc(0x1B)).color(DIM).small());
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let resp = ui
-                            .add_enabled(
-                                self.spatial_pending.is_none() && !st.busy,
-                                |ui: &mut egui::Ui| pill(ui, shown, state, Some(tip.as_str())),
+                match st.spatial_type {
+                    Some(t) => {
+                        let shown = self.spatial_mode_pending.unwrap_or(t);
+                        let tip = "Запись: команда 0x0422 (0=выкл, 1=фиксированный, 2=отслеживание головы); чтение 0x012A".to_string();
+                        ui.horizontal_wrapped(|ui| {
+                            ui.vertical(|ui| {
+                                ui.label(tables::switch_name(0x1B));
+                                ui.label(egui::RichText::new(tables::switch_desc(0x1B)).color(DIM).small());
+                            });
+                            ui.add_enabled(
+                                self.spatial_mode_pending.is_none() && !st.busy,
+                                |ui: &mut egui::Ui| {
+                                    ui.horizontal(|ui| {
+                                        for &(val, name) in &[
+                                            (0u8, "Выкл"),
+                                            (1, "Фиксированный"),
+                                            (2, "С отслеживанием головы"),
+                                        ] {
+                                            let resp = ui
+                                                .radio_value(&mut self.spatial_mode_sel, val, name)
+                                                .on_hover_text(tip.as_str());
+                                            if resp.clicked()
+                                                && self.spatial_mode_pending.is_none()
+                                                && !st.busy
+                                                && shown != val
+                                                && self.spawn_task(move |core, tx| {
+                                                    session::task_set_spatial_mode(core, tx, val)
+                                                })
+                                            {
+                                                self.spatial_mode_pending = Some(val);
+                                                self.spatial_mode_pending_at = Some(Instant::now());
+                                                eprintln!("[budgui] spatial mode pending: {val}");
+                                            }
+                                        }
+                                    })
+                                    .response
+                                },
                             )
                             .on_disabled_hover_text("Операция выполняется…");
-                        if resp.clicked() {
-                            let new = !shown;
-                            if new != cur
-                                && self.spawn_task(move |core, tx| session::task_set_spatial(core, tx, new))
-                            {
-                                self.spatial_pending = Some(new);
-                                self.spatial_pending_at = Some(Instant::now());
-                                eprintln!("[budgui] spatial pending: {new}");
-                            }
-                        }
-                    });
-                });
+                        });
+                    }
+                    None => {
+                        let cur = st.switches.get(&0x1B).map(|v| *v != 0).unwrap_or(false);
+                        let shown = self.spatial_pending.unwrap_or(cur);
+                        let state = if shown { "вкл" } else { "выкл" };
+                        let tip = tables::switch_tooltip(0x1B);
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.label(tables::switch_name(0x1B));
+                                ui.label(egui::RichText::new(tables::switch_desc(0x1B)).color(DIM).small());
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let resp = ui
+                                    .add_enabled(
+                                        self.spatial_pending.is_none() && !st.busy,
+                                        |ui: &mut egui::Ui| pill(ui, shown, state, Some(tip.as_str())),
+                                    )
+                                    .on_disabled_hover_text("Операция выполняется…");
+                                if resp.clicked() {
+                                    let new = !shown;
+                                    if new != cur
+                                        && self.spawn_task(move |core, tx| session::task_set_spatial(core, tx, new))
+                                    {
+                                        self.spatial_pending = Some(new);
+                                        self.spatial_pending_at = Some(Instant::now());
+                                        eprintln!("[budgui] spatial pending: {new}");
+                                    }
+                                }
+                            });
+                        });
+                    }
+                }
             }
             // safe switches: STATUS_QUERY_IDS minus dangerous ids minus 0x1B
             let ids: Vec<u8> = tables::STATUS_QUERY_IDS
@@ -816,7 +1303,268 @@ impl BudApp {
                         }
                     });
                 });
+                if id == 0x1D && on {
+                    // Bass band sliders (QuickBuds 0x041B `FB 05 <level> <band>`):
+                    // under the switch row while bass is ON. Range ±6 (limits
+                    // undocumented — verify on device; TX logged to stderr).
+                    // Written on drag release / focus loss only (debounce).
+                    ui.add_space(2.0);
+                    for i in 0..3usize {
+                        let band = (i + 1) as u8;
+                        let mut v = self.bass_levels[i];
+                        let resp = ui.add_enabled(
+                            self.bass_pending.is_none() && !st.busy,
+                            |ui: &mut egui::Ui| {
+                                ui.add(
+                                    egui::Slider::new(&mut v, -6..=6)
+                                        .text(match band {
+                                            1 => "Бас L",
+                                            2 => "Бас M",
+                                            _ => "Бас H",
+                                        }),
+                                )
+                                .on_hover_text(
+                                    "Диапазон -6..+6; точные лимиты не задокументированы (проверка на устройстве); запись: команда 0x041B",
+                                )
+                            },
+                        );
+                        if (resp.drag_stopped() || resp.lost_focus())
+                            && v != self.bass_levels[i]
+                            && self.bass_pending.is_none()
+                            && !st.busy
+                            && self.spawn_task(move |core, tx| session::task_set_bass(core, tx, band, v))
+                        {
+                            self.bass_levels[i] = v;
+                            self.bass_pending = Some((band, v));
+                            self.bass_pending_at = Some(Instant::now());
+                            eprintln!("[budgui] bass pending: band {band} level {v}");
+                        }
+                    }
+                }
             }
+            // Auto power-off timer (0x040A write / 0x0111 read): dedicated
+            // opcode, not a feature switch. Presets 10/15/20/30 min — the valid
+            // range is undocumented; an unusual read value is inserted into the list.
+            {
+                let presets = [10u8, 15, 20, 30];
+                let sel = self
+                    .auto_off_pending
+                    .unwrap_or(st.auto_off.unwrap_or(self.auto_off_sel));
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label("Автоотключение");
+                        ui.label(
+                            egui::RichText::new("Автоматически выключает наушники по таймеру")
+                                .color(DIM)
+                                .small(),
+                        );
+                        if st.auto_off.is_none() {
+                            ui.label(egui::RichText::new("(нет ответа)").color(DIM).small());
+                        }
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_enabled(
+                            self.auto_off_pending.is_none() && !st.busy,
+                            |ui: &mut egui::Ui| {
+                                egui::ComboBox::from_id_salt("auto_off_combo")
+                                    .selected_text(format!("{sel} мин"))
+                                    .width(110.0)
+                                    .show_ui(ui, |ui| {
+                                        let mut list: Vec<u8> = presets.to_vec();
+                                        if !list.contains(&sel) {
+                                            list.push(sel);
+                                            list.sort();
+                                        }
+                                        for m in list {
+                                            if ui
+                                                .selectable_value(
+                                                    &mut self.auto_off_sel,
+                                                    m,
+                                                    format!("{m} мин"),
+                                                )
+                                                .changed()
+                                            {
+                                                if self.spawn_task(move |core, tx| {
+                                                    session::task_set_auto_off(core, tx, m)
+                                                }) {
+                                                    self.auto_off_pending = Some(m);
+                                                    self.auto_off_pending_at = Some(Instant::now());
+                                                    eprintln!("[budgui] auto-off pending: {m} мин");
+                                                }
+                                            }
+                                        }
+                                    }).response
+                            },
+                        )
+                        .on_disabled_hover_text("Операция выполняется…");
+                    });
+                });
+            }
+            // High volume (0x0407 write / 0x0110 read): dedicated opcode, not a
+            // feature switch. Optimistic pill while the read is unanswered.
+            {
+                let val = st.high_vol;
+                let cur = val.unwrap_or(false);
+                let shown = self.high_vol_pending.unwrap_or(cur);
+                let state = if shown { "вкл" } else { "выкл" };
+                let tip = "Запись: команда 0x0407 [01/00]; чтение 0x0110".to_string();
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label("Высокая громкость");
+                        ui.label(
+                            egui::RichText::new("Разрешает повышенную громкость наушников")
+                                .color(DIM)
+                                .small(),
+                        );
+                        if val.is_none() {
+                            ui.label(egui::RichText::new("(нет ответа)").color(DIM).small());
+                        }
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let resp = ui
+                            .add_enabled(
+                                self.high_vol_pending.is_none() && !st.busy,
+                                |ui: &mut egui::Ui| pill(ui, shown, state, Some(tip.as_str())),
+                            )
+                            .on_disabled_hover_text("Операция выполняется…");
+                        if resp.clicked() {
+                            let new = !shown;
+                            if new != cur
+                                && self
+                                    .spawn_task(move |core, tx| session::task_set_high_vol(core, tx, new))
+                            {
+                                self.high_vol_pending = Some(new);
+                                self.high_vol_pending_at = Some(Instant::now());
+                                eprintln!("[budgui] high-vol pending: {new}");
+                            }
+                        }
+                    });
+                });
+            }
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(6.0);
+            // Gesture editor (0x0108 read / 0x0401 whole-table write): rows are
+            // dev/btn/act labels + an fn dropdown; edits are local until
+            // «Сохранить жесты» (write + mandatory 0x0108 read-back verify);
+            // «Отмена» reverts to the device table. No auto-write on connect.
+            ui.horizontal(|ui| {
+                ui.heading("Управление касанием");
+                if self.gestures_pending.is_some() {
+                    ui.label(egui::RichText::new("· запись…").color(DIM).small());
+                } else if self.gestures_dirty {
+                    ui.label(
+                        egui::RichText::new("· есть несохранённые изменения")
+                            .color(YELLOW)
+                            .small(),
+                    );
+                }
+            });
+            ui.add_space(2.0);
+            // snapshot the edit table + per-row fn choices into locals: the row
+            // closures below then touch no `self` fields (nested-capture proof).
+            let edit_snapshot: Vec<(u8, u8, u8, u8)> = self.gestures_edit.clone();
+            let mut new_fns: Vec<u8> = edit_snapshot.iter().map(|r| r.3).collect();
+            let known_fns: [u8; 17] = [
+                0x00, 0x01, 0x03, 0x05, 0x06, 0x07, 0x08, 0x0A, 0x0B, 0x0C, 0x0D, 0x11, 0x12,
+                0x16, 0x19, 0x1C, 0x1D,
+            ];
+            let fname = |c: u8| {
+                let n = tables::fn_name(c);
+                if n == "?" {
+                    format!("{c:02X}")
+                } else {
+                    n.to_string()
+                }
+            };
+            ui.add_enabled(
+                self.gestures_pending.is_none() && !st.busy && !edit_snapshot.is_empty(),
+                |ui: &mut egui::Ui| {
+                    ui.vertical(|ui| {
+                        for i in 0..edit_snapshot.len() {
+                            let (dev, btn, act, f) = edit_snapshot[i];
+                            let mut cands = known_fns.to_vec();
+                            if !cands.contains(&f) {
+                                cands.push(f);
+                            }
+                            ui.horizontal(|ui| {
+                                ui.label(format!(
+                                    "{}, {}, {}",
+                                    tables::side_name(dev),
+                                    tables::btn_name(btn),
+                                    tables::act_name(act)
+                                ));
+                                ui.label("→");
+                                egui::ComboBox::from_id_salt(("gesture_fn", i))
+                                    .selected_text(fname(f))
+                                    .show_ui(ui, |ui| {
+                                        for &c in &cands {
+                                            let text = fname(c);
+                                            ui.selectable_value(&mut new_fns[i], c, text);
+                                        }
+                                    });
+                            });
+                        }
+                    }).response
+                },
+            )
+            .on_disabled_hover_text("Операция выполняется… дождитесь завершения");
+            if edit_snapshot.is_empty() {
+                ui.label(
+                    egui::RichText::new("таблица жестов не получена (0x0108)")
+                        .color(DIM)
+                        .small(),
+                );
+            }
+            for (i, &nf) in new_fns.iter().enumerate() {
+                if nf != edit_snapshot[i].3 {
+                    self.gestures_edit[i].3 = nf;
+                    self.gestures_dirty = true;
+                }
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let save_ok =
+                    self.gestures_pending.is_none() && !st.busy && !self.gestures_edit.is_empty();
+                let resp = ui
+                    .add_enabled(save_ok, |ui: &mut egui::Ui| {
+                        ui.button("Сохранить жесты").on_hover_text(
+                            "0x0401: запись всей таблицы + проверка обратным чтением 0x0108",
+                        )
+                    })
+                    .on_disabled_hover_text(if save_ok {
+                        "Операция выполняется…"
+                    } else if self.gestures_edit.is_empty() {
+                        "Таблица жестов не получена"
+                    } else {
+                        "Операция выполняется…"
+                    });
+                if resp.clicked() {
+                    let table = self.gestures_edit.clone();
+                    let slots = table.len();
+                    if self.spawn_task(move |core, tx| {
+                        session::task_set_gestures(core, tx, table)
+                    }) {
+                        self.gestures_pending = Some(true);
+                        self.gestures_pending_at = Some(Instant::now());
+                        eprintln!("[budgui] gestures save pending: {slots} slots");
+                    }
+                }
+                let resp = ui
+                    .add_enabled(
+                        self.gestures_pending.is_none() && !st.busy,
+                        |ui: &mut egui::Ui| {
+                            ui.button("Отмена")
+                                .on_hover_text("Вернуть значения, прочитанные с устройства")
+                        },
+                    )
+                    .on_disabled_hover_text("Операция выполняется…");
+                if resp.clicked() {
+                    self.gestures_edit = st.gestures.clone();
+                    self.gestures_dirty = false;
+                    eprintln!("[budgui] gestures edit reverted to the device table");
+                }
+            });
             ui.add_space(8.0);
             ui.separator();
             ui.add_space(8.0);
@@ -974,6 +1722,17 @@ impl BudApp {
                             tables::wear_state_name(*s).unwrap_or("?")
                         )
                     })
+                    .collect();
+                ui.label(parts.join(" · ").as_str());
+            });
+        }
+        if !st.use_time.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Время использования:").strong());
+                let parts: Vec<String> = [1u8, 2, 3]
+                    .iter()
+                    .filter_map(|d| st.use_time.get(d).map(|t| (*d, *t)))
+                    .map(|(d, t)| format!("{} {}", tables::part_name(d), tables::fmt_use_time(t)))
                     .collect();
                 ui.label(parts.join(" · ").as_str());
             });

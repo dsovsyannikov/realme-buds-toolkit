@@ -79,6 +79,13 @@ pub enum TaskKind {
     Eq,
     Switch(u8),
     Spatial,
+    FindBuds,
+    AutoOff,
+    Bass,
+    HighVol,
+    SpatialMode,
+    Gestures,
+    CustomEq,
 }
 
 #[derive(Debug, Clone)]
@@ -117,7 +124,14 @@ pub struct DeviceState {
     pub eq_error: Option<String>,
     pub spatial_type: Option<u8>, // 0x012A: 0=off 1=fixed 2=head (may be unanswered)
     pub switches: HashMap<u8, u8>,
-    pub gestures_raw: Vec<u8>,
+    pub use_time: HashMap<u8, u32>, // 0x050E use-time push: devType -> raw value
+    pub auto_off: Option<u8>, // 0x0111: auto power-off minutes (may be unanswered)
+    pub high_vol: Option<bool>, // 0x0110: high-volume flag (may be unanswered)
+    pub bass_bands: Option<Vec<(u8, i8)>>, // 0x0124/0x012C/0x0508: (band 1-3, level s8)
+    /// Parsed 0x0108 gesture table: (devType, button, action, function) per slot.
+    pub gestures: Vec<(u8, u8, u8, u8)>,
+    /// 0x0122 custom-EQ list (parsed EqInfo records).
+    pub custom_eqs: Vec<codec::CustomEq>,
     pub notes: Vec<String>,
     pub error: Option<String>,
 }
@@ -368,6 +382,37 @@ impl Core {
                     break;
                 }
             }
+            0x050E => {
+                // use-time push: records [devType, time u32 LE]; §5.5: no app
+                // reply required — parse only. Replace the whole map on match.
+                let recs = codec::parse_use_time(payload);
+                if !recs.is_empty() {
+                    st.use_time.clear();
+                    for (dev, t) in recs {
+                        st.use_time.insert(dev, t);
+                    }
+                }
+            }
+            0x0508 => {
+                // bass engine status push: layout not byte-documented —
+                // conservative parse; raw hex always to stderr for device checks.
+                eprintln!("[budgui] 0x0508 push: [{}]", codec::hex(payload));
+                if let Some(bands) = codec::parse_bass_status(payload) {
+                    st.bass_bands = Some(bands);
+                }
+            }
+            0x0504 => {
+                // EQ mode change push: `[id]` (known-protocols §5) — conservative
+                // decode, first byte as the new eq id; raw hex to stderr.
+                eprintln!("[budgui] 0x0504 push: [{}]", codec::hex(payload));
+                if !payload.is_empty() {
+                    st.eq_id = Some(payload[0]);
+                }
+            }
+            0x0506 => {
+                // custom EQ push: layout not documented — hex-log only.
+                eprintln!("[budgui] 0x0506 push (custom EQ): [{}]", codec::hex(payload));
+            }
             _ => {}
         }
     }
@@ -506,6 +551,12 @@ fn dispatch(core: &Arc<Core>, cmd: u16, seq: u8, payload: &[u8]) {
         0x051D => {
             // phone spatial -> 01
             let _ = core.send_frame(0x851D, seq, &[0x01]);
+        }
+        0x0402 => {
+            // buds-side "find earbuds" button: the app must answer [00]
+            // (public spec §5.3) or the link may reset.
+            core.push_event(cmd, seq, payload);
+            let _ = core.send_frame(0x8402, seq, &[0x00]);
         }
         // 0x0503/0x0504/0x0510... status pushes and anything unknown: no answer
         _ => core.push_event(cmd, seq, payload),
@@ -760,6 +811,38 @@ pub fn task_init(core: Arc<Core>, events: Sender<UiEvent>) {
     });
 }
 
+/// Bass engine read: 0x0124, fallback 0x012C (bassBands-3 models). The byte
+/// layout is undocumented — conservative parse; the raw reply always goes to
+/// stderr so the exchange can be verified on a real device.
+fn read_bass_bands(core: &Arc<Core>) -> Result<(), SessionError> {
+    let read = |cmd: u16| -> Result<Option<Vec<(u8, i8)>>, SessionError> {
+        match core.request(cmd, &[], REQ_TIMEOUT) {
+            Ok((_, p)) => {
+                eprintln!("[budgui] bass 0x{cmd:04X} reply: [{}]", codec::hex(&p));
+                Ok(codec::parse_bass_status(&p))
+            }
+            Err(SessionError::Timeout { .. }) => Ok(None),
+            Err(e) => Err(e),
+        }
+    };
+    match read(0x0124)? {
+        Some(bands) => {
+            core.state.lock().unwrap().bass_bands = Some(bands);
+            Ok(())
+        }
+        None => match read(0x012C)? {
+            Some(bands) => {
+                core.state.lock().unwrap().bass_bands = Some(bands);
+                Ok(())
+            }
+            None => {
+                note(core, "чтение баса (0x0124/0x012C) без ответа".into());
+                Ok(())
+            }
+        },
+    }
+}
+
 fn run_init(core: &Arc<Core>, events: &Sender<UiEvent>) -> Result<(), SessionError> {
     std::thread::sleep(Duration::from_millis(300)); // wait 300 ms after connect
 
@@ -880,7 +963,10 @@ fn run_init(core: &Arc<Core>, events: &Sender<UiEvent>) -> Result<(), SessionErr
         }
     })?;
     read_step(core, 0x0108, &[], "жесты", |st, p| {
-        st.gestures_raw = p.to_vec();
+        match codec::parse_gestures(p) {
+            Some(g) => st.gestures = g,
+            None => eprintln!("[budgui] 0x0108: unparsed table: [{}]", codec::hex(p)),
+        }
     })?;
     read_step(core, 0x0105, &[], "прошивка", |st, p| {
         if let Some((t, raw)) = codec::parse_firmware(p) {
@@ -896,6 +982,22 @@ fn run_init(core: &Arc<Core>, events: &Sender<UiEvent>) -> Result<(), SessionErr
             st.eq_id = Some(p[1]);
         }
     })?;
+    read_step(core, 0x0122, &[], "свой EQ", |st, p| {
+        eprintln!("[budgui] 0x0122 reply: [{}]", codec::hex(p));
+        if let Some(list) = codec::parse_custom_eq_list(p) {
+            st.custom_eqs = list;
+        }
+    })?;
+    read_step(core, 0x0110, &[], "высокая громкость", |st, p| {
+        if let Some(v) = codec::parse_flag_u8(p) {
+            st.high_vol = Some(v != 0);
+        }
+    })?;
+    read_step(core, 0x0111, &[], "автоотключение", |st, p| {
+        if let Some(m) = codec::parse_flag_u8(p) {
+            st.auto_off = Some(m);
+        }
+    })?;
     match core.request(0x012A, &[], Duration::from_millis(1200)) {
         Ok((_, p)) => {
             if !p.is_empty() && p[0] == 0 && p.len() >= 2 {
@@ -907,6 +1009,8 @@ fn run_init(core: &Arc<Core>, events: &Sender<UiEvent>) -> Result<(), SessionErr
         }
         Err(e) => return Err(e),
     }
+    // bass engine: 0x0124, fallback 0x012C (bassBands-3 models)
+    read_bass_bands(core)?;
     let _ = events; // events used via note()/log() above
     Ok(())
 }
@@ -920,13 +1024,17 @@ pub fn task_refresh_all(core: Arc<Core>, events: Sender<UiEvent>) {
             body
         };
         let mut failed = 0;
-        let steps: [(&str, u16, Vec<u8>); 6] = [
+        let steps: [(&str, u16, Vec<u8>); 10] = [
             ("батарея", 0x0106, vec![]),
             ("ANC", 0x010C, vec![0x01, 0x01]),
             ("EQ", 0x010F, vec![]),
             ("надевание", 0x0109, vec![]),
             ("прошивка", 0x0105, vec![]),
             ("тумблеры", 0x010D, ids),
+            ("высокая громкость", 0x0110, vec![]),
+            ("автоотключение", 0x0111, vec![]),
+            ("жесты", 0x0108, vec![]),
+            ("свой EQ", 0x0122, vec![]),
         ];
         for (name, cmd, payload) in steps {
             let r = read_step(
@@ -962,6 +1070,27 @@ pub fn task_refresh_all(core: Arc<Core>, events: Sender<UiEvent>) {
                         }
                     }
                     0x010D => parse_switches_reply(st, p),
+                    0x0110 => {
+                        if let Some(v) = codec::parse_flag_u8(p) {
+                            st.high_vol = Some(v != 0);
+                        }
+                    }
+                    0x0111 => {
+                        if let Some(m) = codec::parse_flag_u8(p) {
+                            st.auto_off = Some(m);
+                        }
+                    }
+                    0x0108 => {
+                        if let Some(g) = codec::parse_gestures(p) {
+                            st.gestures = g;
+                        }
+                    }
+                    0x0122 => {
+                        eprintln!("[budgui] 0x0122 reply: [{}]", codec::hex(p));
+                        if let Some(list) = codec::parse_custom_eq_list(p) {
+                            st.custom_eqs = list;
+                        }
+                    }
                     _ => {}
                 },
             );
@@ -974,6 +1103,16 @@ pub fn task_refresh_all(core: Arc<Core>, events: Sender<UiEvent>) {
             let mut st = core.state.lock().unwrap();
             st.anc_error = None;
             st.eq_error = None;
+        }
+        // spatial type re-read: 0x012A may never answer (Air8 Pro quirk)
+        if let Ok((_, p)) = core.request(0x012A, &[], Duration::from_millis(1200)) {
+            if !p.is_empty() && p[0] == 0 && p.len() >= 2 {
+                core.state.lock().unwrap().spatial_type = Some(p[1]);
+            }
+        }
+        // bass engine re-read (0x0124, fallback 0x012C)
+        if read_bass_bands(core).is_err() {
+            failed += 1;
         }
         if failed == 0 {
             core.log(LogLevel::Ok, "данные обновлены".into());
@@ -1265,6 +1404,305 @@ pub fn task_set_spatial(core: Arc<Core>, events: Sender<UiEvent>, on: bool) {
             .unwrap()
             .switches
             .insert(0x1B, new.unwrap_or(val));
+    });
+}
+
+/// Find-my-earbuds: 0x0400 [01] start / [00] stop — the buds play a sound.
+pub fn task_find_buds(core: Arc<Core>, events: Sender<UiEvent>, on: bool) {
+    task_wrap(&core, &events, TaskKind::FindBuds, move |core, _events| {
+        let val = if on { 1u8 } else { 0 };
+        match core.request_status(0x0400, &[val], DEFAULT_TIMEOUT) {
+            Ok(0) => core.log(
+                LogLevel::Ok,
+                format!(
+                    "поиск наушников: звук {}",
+                    if on { "включён (0x0400 01)" } else { "остановлен (0x0400 00)" }
+                ),
+            ),
+            Ok(st) => core.log(LogLevel::Warn, format!("0x0400 → статус {st:02X}")),
+            Err(e) => core.log(LogLevel::Error, format!("0x0400: {e}")),
+        }
+    });
+}
+
+/// Auto power-off timer: 0x040A [minutes], read back via 0x0111. On readback
+/// timeout the state is left untouched — the UI falls back to the last chosen
+/// preset and shows the «(нет ответа)» marker.
+pub fn task_set_auto_off(core: Arc<Core>, events: Sender<UiEvent>, minutes: u8) {
+    task_wrap(&core, &events, TaskKind::AutoOff, move |core, _events| {
+        match core.request_status(0x040A, &[minutes], DEFAULT_TIMEOUT) {
+            Ok(0) => {}
+            Ok(st) => {
+                core.log(LogLevel::Warn, format!("0x040A → статус {st:02X}"));
+                return;
+            }
+            Err(e) => {
+                core.log(LogLevel::Error, format!("0x040A: {e}"));
+                return;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(400));
+        match core.request(0x0111, &[], REQ_TIMEOUT) {
+            Ok((_, p)) => match codec::parse_flag_u8(&p) {
+                Some(m) => {
+                    core.state.lock().unwrap().auto_off = Some(m);
+                    core.log(LogLevel::Ok, format!("автоотключение: {m} мин (обратное чтение)"));
+                }
+                None => core.log(
+                    LogLevel::Warn,
+                    format!("0x0111 без разбора: [{}]", codec::hex(&p)),
+                ),
+            },
+            Err(SessionError::Timeout { .. }) => {
+                core.log(LogLevel::Warn, "0x040A принят; 0x0111 без ответа".into());
+            }
+            Err(e) => core.log(LogLevel::Error, format!("0x0111: {e}")),
+        }
+    });
+}
+
+/// High volume: 0x0407 [01/00], read back via 0x0110. On readback timeout the
+/// written value is kept (optimistic toggle) — the log says so.
+pub fn task_set_high_vol(core: Arc<Core>, events: Sender<UiEvent>, on: bool) {
+    task_wrap(&core, &events, TaskKind::HighVol, move |core, _events| {
+        let val = if on { 1u8 } else { 0 };
+        match core.request_status(0x0407, &[val], DEFAULT_TIMEOUT) {
+            Ok(0) => {}
+            Ok(st) => {
+                core.log(LogLevel::Warn, format!("0x0407 → статус {st:02X}"));
+                return;
+            }
+            Err(e) => {
+                core.log(LogLevel::Error, format!("0x0407: {e}"));
+                return;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(400));
+        match core.request(0x0110, &[], REQ_TIMEOUT) {
+            Ok((_, p)) => match codec::parse_flag_u8(&p) {
+                Some(v) => {
+                    core.state.lock().unwrap().high_vol = Some(v != 0);
+                    core.log(
+                        LogLevel::Ok,
+                        format!(
+                            "высокая громкость: {} (обратное чтение)",
+                            if v != 0 { "вкл" } else { "выкл" }
+                        ),
+                    );
+                }
+                None => core.log(
+                    LogLevel::Warn,
+                    format!("0x0110 без разбора: [{}]", codec::hex(&p)),
+                ),
+            },
+            Err(SessionError::Timeout { .. }) => {
+                core.state.lock().unwrap().high_vol = Some(on);
+                core.log(
+                    LogLevel::Warn,
+                    "0x0407 принят; 0x0110 без ответа — показано заданное значение".into(),
+                );
+            }
+            Err(e) => core.log(LogLevel::Error, format!("0x0110: {e}")),
+        }
+    });
+}
+
+/// Bass band level (QuickBuds form): 0x041B `FB 05 <level s8> <band>`. No
+/// readback — the 0x0124 layout is undocumented; TX and status go to stderr
+/// and the log for device verification.
+pub fn task_set_bass(core: Arc<Core>, events: Sender<UiEvent>, band: u8, level: i8) {
+    task_wrap(&core, &events, TaskKind::Bass, move |core, _events| {
+        let payload = codec::bass_band_payload(level, band);
+        eprintln!("[budgui] bass TX 0x041B [{}]", codec::hex(&payload));
+        match core.request_status(0x041B, &payload, DEFAULT_TIMEOUT) {
+            Ok(0) => {
+                eprintln!("[budgui] bass OK: band {band} level {level}");
+                core.log(
+                    LogLevel::Ok,
+                    format!("бас: полоса {band}, уровень {level:+} — записано"),
+                );
+            }
+            Ok(st) => {
+                eprintln!("[budgui] bass status {st:02X}: band {band} level {level}");
+                core.log(LogLevel::Warn, format!("0x041B → статус {st:02X}"));
+            }
+            Err(e) => {
+                eprintln!("[budgui] bass error: {e}");
+                core.log(LogLevel::Error, format!("0x041B: {e}"));
+            }
+        }
+    });
+}
+
+/// Spatial mode (radio path): 0x0422 type 0/1/2 + 0x012A readback — used when
+/// 0x012A answers (spatial_type known). task_set_spatial keeps the 1B pill path.
+pub fn task_set_spatial_mode(core: Arc<Core>, events: Sender<UiEvent>, t: u8) {
+    task_wrap(&core, &events, TaskKind::SpatialMode, move |core, _events| {
+        match core.request_status(0x0422, &[t], DEFAULT_TIMEOUT) {
+            Ok(0) => {}
+            Ok(st) => {
+                core.log(LogLevel::Warn, format!("0x0422 → статус {st:02X}"));
+                return;
+            }
+            Err(e) => {
+                core.log(LogLevel::Error, format!("0x0422: {e}"));
+                return;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        match core.request(0x012A, &[], Duration::from_millis(1200)) {
+            Ok((_, p)) => {
+                if !p.is_empty() && p[0] == 0 && p.len() >= 2 {
+                    core.state.lock().unwrap().spatial_type = Some(p[1]);
+                    core.log(
+                        LogLevel::Ok,
+                        format!("spatial: режим {t}, обратное чтение тип {}", p[1]),
+                    );
+                } else {
+                    core.log(LogLevel::Warn, "0x0422 принят; 0x012A без разбора".into());
+                }
+            }
+            Err(SessionError::Timeout { .. }) => {
+                core.state.lock().unwrap().spatial_type = Some(t);
+                core.log(
+                    LogLevel::Warn,
+                    "0x0422 принят; 0x012A без ответа — показано заданное значение".into(),
+                );
+            }
+            Err(e) => core.log(LogLevel::Error, format!("0x012A: {e}")),
+        }
+    });
+}
+
+/// Gesture table write (0x0401, whole table) with mandatory read-back verify:
+/// 0x0108 is re-read and compared — the ack alone is not proof (known-protocols
+/// §5). On mismatch the device truth wins: state gets the read-back table and
+/// the UI mirror follows it (revert). Whole table hex-logged before/after.
+pub fn task_set_gestures(core: Arc<Core>, events: Sender<UiEvent>, table: Vec<(u8, u8, u8, u8)>) {
+    task_wrap(&core, &events, TaskKind::Gestures, move |core, _events| {
+        let payload = codec::gestures_write_payload(&table);
+        eprintln!("[budgui] 0x0401 write: [{}]", codec::hex(&payload));
+        match core.request_status(0x0401, &payload, DEFAULT_TIMEOUT) {
+            Ok(0) => {}
+            Ok(st) => {
+                core.log(
+                    LogLevel::Error,
+                    format!("жесты: запись отклонена, статус {st:02X}"),
+                );
+                return;
+            }
+            Err(e) => {
+                core.log(LogLevel::Error, format!("жесты: {e}"));
+                return;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        match core.request(0x0108, &[], DEFAULT_TIMEOUT) {
+            Ok((_, p)) => {
+                eprintln!("[budgui] 0x0108 read-back: [{}]", codec::hex(&p));
+                match codec::parse_gestures(&p) {
+                    Some(read) if read == table => {
+                        core.log(
+                            LogLevel::Ok,
+                            format!(
+                                "жесты сохранены ({} слотов, сверено с устройством)",
+                                table.len()
+                            ),
+                        );
+                        core.state.lock().unwrap().gestures = table;
+                    }
+                    Some(read) => {
+                        core.log(
+                            LogLevel::Error,
+                            "жесты: расхождение после записи — показано состояние устройства".into(),
+                        );
+                        core.state.lock().unwrap().gestures = read;
+                    }
+                    None => {
+                        core.log(
+                            LogLevel::Error,
+                            format!(
+                                "жесты: запись принята, но 0x0108 не разобран: [{}]",
+                                codec::hex(&p)
+                            ),
+                        );
+                    }
+                }
+            }
+            Err(e) => {
+                core.log(
+                    LogLevel::Error,
+                    format!("жесты: запись принята, но 0x0108 не прочитан: {e}"),
+                );
+            }
+        }
+    });
+}
+
+/// Custom-EQ write (0x0418): act 01=add / 02=save / 03=delete. The min/max bytes
+/// are undocumented — the ±6 dB band range is sent (logged). After the write the
+/// list is re-read (0x0122) so the UI shows the device truth.
+pub fn task_custom_eq(
+    core: Arc<Core>,
+    events: Sender<UiEvent>,
+    act: u8,
+    eq_id: u8,
+    name: String,
+    bands: Vec<(u16, i8)>,
+) {
+    task_wrap(&core, &events, TaskKind::CustomEq, move |core, _events| {
+        let payload = codec::custom_eq_write_payload(
+            act,
+            codec::CUSTOM_EQ_MIN_GAIN,
+            codec::CUSTOM_EQ_MAX_GAIN,
+            eq_id,
+            &name,
+            &bands,
+        );
+        let act_name = match act {
+            0x01 => "добавление",
+            0x02 => "сохранение",
+            0x03 => "удаление",
+            _ => "запись",
+        };
+        eprintln!(
+            "[budgui] 0x0418 write ({act_name}, eqId {eq_id}): [{}]",
+            codec::hex(&payload)
+        );
+        match core.request_status(0x0418, &payload, DEFAULT_TIMEOUT) {
+            Ok(0) => {
+                core.log(
+                    LogLevel::Ok,
+                    format!("свой EQ: {act_name} eqId {eq_id} принят"),
+                );
+            }
+            Ok(st) => {
+                core.log(
+                    LogLevel::Error,
+                    format!("свой EQ: {act_name} отклонён, статус {st:02X}"),
+                );
+                return;
+            }
+            Err(e) => {
+                core.log(LogLevel::Error, format!("свой EQ: {e}"));
+                return;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        match core.request(0x0122, &[], DEFAULT_TIMEOUT) {
+            Ok((_, p)) => {
+                eprintln!("[budgui] 0x0122 re-read: [{}]", codec::hex(&p));
+                if let Some(list) = codec::parse_custom_eq_list(&p) {
+                    core.state.lock().unwrap().custom_eqs = list;
+                }
+            }
+            Err(e) => {
+                core.log(
+                    LogLevel::Warn,
+                    format!("свой EQ: список не перечитан: {e}"),
+                );
+            }
+        }
     });
 }
 

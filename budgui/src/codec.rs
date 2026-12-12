@@ -273,6 +273,203 @@ pub fn parse_wear(payload: &[u8]) -> Option<Vec<(u8, u8)>> {
     None
 }
 
+/// 0x050E use-time push: records `[devType, time u32 LE]` (5 bytes each,
+/// devType 1=L / 2=R / 3=case, §8 UseTimeInfo). Tolerates an optional
+/// leading count or status byte (0x0503 family) and a flat record list.
+pub fn parse_use_time(payload: &[u8]) -> Vec<(u8, u32)> {
+    fn recs(body: &[u8], count: usize) -> Vec<(u8, u32)> {
+        (0..count)
+            .map(|i| {
+                let b = &body[i * 5..][..5];
+                (b[0], u32::from_le_bytes([b[1], b[2], b[3], b[4]]))
+            })
+            .collect()
+    }
+    for &off in &[0usize, 1] {
+        if off >= payload.len() {
+            continue;
+        }
+        let count = payload[off] as usize;
+        if count == 0 || off + 1 + 5 * count != payload.len() {
+            continue;
+        }
+        let out = recs(&payload[off + 1..], count);
+        if out.iter().all(|(d, _)| (1..=3).contains(d)) {
+            return out;
+        }
+    }
+    if !payload.is_empty() && payload.len() % 5 == 0 {
+        let out = recs(payload, payload.len() / 5);
+        if out.iter().all(|(d, _)| (1..=3).contains(d)) {
+            return out;
+        }
+    }
+    Vec::new()
+}
+
+/// 0x041B QuickBuds bass-band payload: `FB 05 <level s8> <band 01 L/02 M/03 H>`.
+/// (APK docs show a different [min,max,cur,type?] form; the QuickBuds form
+/// wins — exact limits undocumented, TX logged to stderr, device check pending.)
+pub fn bass_band_payload(level: i8, band: u8) -> Vec<u8> {
+    vec![0xFB, 0x05, level as u8, band]
+}
+
+/// `[status, value u8]` reply: 0x0110 high-volume flag, 0x0111 auto-off minutes.
+pub fn parse_flag_u8(payload: &[u8]) -> Option<u8> {
+    if payload.len() >= 2 && payload[0] == 0 {
+        Some(payload[1])
+    } else {
+        None
+    }
+}
+
+/// Bass engine status (0x0124/0x012C reply, 0x0508 push): `[status, count,
+/// (band 1-3, level s8)...]`. The byte layout is not documented (APK
+/// BassEngineInfo differs) — conservative parse; callers log the raw hex to
+/// stderr so the exchange can be verified on a real device. Tolerates a
+/// missing status byte (push form).
+pub fn parse_bass_status(payload: &[u8]) -> Option<Vec<(u8, i8)>> {
+    if payload.is_empty() {
+        return None;
+    }
+    let body = if payload[0] == 0 { &payload[1..] } else { payload };
+    if body.len() < 3 {
+        return None;
+    }
+    let count = body[0] as usize;
+    if count < 1 || count > 8 || 1 + 2 * count != body.len() {
+        return None;
+    }
+    let out: Vec<(u8, i8)> = (0..count)
+        .map(|i| (body[1 + 2 * i], body[2 + 2 * i] as i8))
+        .collect();
+    if out.iter().all(|(b, _)| (1..=3).contains(b)) {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// 0x8108 gesture table: `[status, count, count×(devType, button, action, function)]`.
+/// Exact-length check rejects truncated tables; returns (dev, btn, act, fn) records.
+pub fn parse_gestures(payload: &[u8]) -> Option<Vec<(u8, u8, u8, u8)>> {
+    if payload.len() < 2 || payload[0] != 0 {
+        return None;
+    }
+    let count = payload[1] as usize;
+    if 2 + 4 * count != payload.len() {
+        return None;
+    }
+    Some(
+        (0..count)
+            .map(|i| {
+                (
+                    payload[2 + 4 * i],
+                    payload[3 + 4 * i],
+                    payload[4 + 4 * i],
+                    payload[5 + 4 * i],
+                )
+            })
+            .collect(),
+    )
+}
+
+/// 0x0401 setKeyFunction payload: `[count, count×(devType, button, action, function)]`
+/// — the whole table. Inverse of `parse_gestures` without the status byte.
+pub fn gestures_write_payload(table: &[(u8, u8, u8, u8)]) -> Vec<u8> {
+    let mut p = vec![table.len() as u8];
+    for &(dev, btn, act, f) in table {
+        p.extend_from_slice(&[dev, btn, act, f]);
+    }
+    p
+}
+
+/// 0x8122 custom-EQ record (APK `CommandUtil.b()`): `[isSelect u8, min i8, max i8,
+/// eqId u8, nameLen u8, name, freqNum u8, freqNum×(freq u16 LE, gain i8)]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomEq {
+    pub is_select: bool,
+    pub min: i8,
+    pub max: i8,
+    pub eq_id: u8,
+    pub name: String,
+    pub bands: Vec<(u16, i8)>, // (freq Hz, gain dB)
+}
+
+/// 0x8122 reply: `[status, EqInfo...]` — variable-length records parsed in sequence
+/// until the payload ends; a record that does not fit stops the loop (the parsed
+/// prefix is still returned). `[status]` alone → `Some(vec![])` (empty list).
+pub fn parse_custom_eq_list(payload: &[u8]) -> Option<Vec<CustomEq>> {
+    if payload.is_empty() || payload[0] != 0 {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut i = 1;
+    while i < payload.len() {
+        // Fixed part is isSelect..freqNum = 6 bytes (name may be empty).
+        if i + 6 > payload.len() {
+            break;
+        }
+        let name_len = payload[i + 4] as usize;
+        if i + 6 + name_len > payload.len() {
+            break;
+        }
+        let name = String::from_utf8_lossy(&payload[i + 5..i + 5 + name_len]).into_owned();
+        let freq_num = payload[i + 5 + name_len] as usize;
+        let mut j = i + 6 + name_len;
+        if j + 3 * freq_num > payload.len() {
+            break;
+        }
+        let mut bands = Vec::with_capacity(freq_num);
+        for _ in 0..freq_num {
+            bands.push((
+                u16::from_le_bytes([payload[j], payload[j + 1]]),
+                payload[j + 2] as i8,
+            ));
+            j += 3;
+        }
+        out.push(CustomEq {
+            is_select: payload[i] != 0,
+            min: payload[i + 1] as i8,
+            max: payload[i + 2] as i8,
+            eq_id: payload[i + 3],
+            name,
+            bands,
+        });
+        i = j;
+    }
+    Some(out)
+}
+
+/// 0x0418 setEqInfo payload: `[act, min, max, eqId, nameLen, name, freqNum,
+/// freqNum×(freq u16 LE, gain i8)]`. act: 01=add / 02=save / 03=delete (QuickBuds
+/// form; the APK doc questions `05=delete?` — unverified). Delete is sent with an
+/// empty name/bands — same shape, the device ignores the rest.
+pub fn custom_eq_write_payload(
+    act: u8,
+    min: i8,
+    max: i8,
+    eq_id: u8,
+    name: &str,
+    bands: &[(u16, i8)],
+) -> Vec<u8> {
+    let mut p = vec![act, min as u8, max as u8, eq_id, name.len() as u8];
+    p.extend_from_slice(name.as_bytes());
+    p.push(bands.len() as u8);
+    for &(freq, gain) in bands {
+        p.extend_from_slice(&freq.to_le_bytes());
+        p.push(gain as u8);
+    }
+    p
+}
+
+/// Default custom-EQ bands for Air8 Pro (BudsLink reference): 62/250/1k/4k/8k/16k Hz.
+pub const CUSTOM_EQ_FREQS: [u16; 6] = [62, 250, 1000, 4000, 8000, 16000];
+/// The 0x0418 min/max bytes are undocumented — the ±6 dB band range is sent instead
+/// (logged to stderr by the task).
+pub const CUSTOM_EQ_MIN_GAIN: i8 = -6;
+pub const CUSTOM_EQ_MAX_GAIN: i8 = 6;
+
 /// 0x8105 payload: `[00, count]` + CSV `'type,versionType,version'` triples.
 /// Returns the triples plus the raw CSV string.
 pub fn parse_firmware(payload: &[u8]) -> Option<(Vec<(u8, u8, String)>, String)> {
@@ -524,6 +721,148 @@ mod tests {
         // invalid: parts must be 1-3
         assert_eq!(parse_wear(&[0x01, 0x07, 0x03]), None);
         assert_eq!(parse_wear(&[]), None);
+    }
+
+    #[test]
+    fn parse_use_time_forms() {
+        // push form: [count, (dev, time u32 LE)...]
+        let mut p = vec![0x02u8];
+        p.push(0x01);
+        p.extend_from_slice(&4980u32.to_le_bytes());
+        p.push(0x02);
+        p.extend_from_slice(&4860u32.to_le_bytes());
+        assert_eq!(parse_use_time(&p), vec![(1, 4980), (2, 4860)]);
+        // with leading status byte: [00, count, ...]
+        let mut q = vec![0x00u8, 0x01];
+        q.push(0x03);
+        q.extend_from_slice(&750u32.to_le_bytes());
+        assert_eq!(parse_use_time(&q), vec![(3, 750)]);
+        // flat records (no count byte)
+        let mut f = Vec::new();
+        f.push(0x01);
+        f.extend_from_slice(&60u32.to_le_bytes());
+        f.push(0x02);
+        f.extend_from_slice(&120u32.to_le_bytes());
+        assert_eq!(parse_use_time(&f), vec![(1, 60), (2, 120)]);
+        // garbage: bad devType / short / empty
+        assert!(parse_use_time(&[0x01, 0x07, 0, 0, 0, 0]).is_empty());
+        assert!(parse_use_time(&[0x01, 0x02]).is_empty());
+        assert!(parse_use_time(&[]).is_empty());
+    }
+
+    #[test]
+    fn bass_band_payload_quickbuds() {
+        // FB 05 <level s8> <band>: band 1=L, 2=M, 3=H; level is signed
+        assert_eq!(bass_band_payload(-3, 1), vec![0xFB, 0x05, 0xFD, 0x01]);
+        assert_eq!(bass_band_payload(5, 3), vec![0xFB, 0x05, 0x05, 0x03]);
+        assert_eq!(bass_band_payload(0, 2), vec![0xFB, 0x05, 0x00, 0x02]);
+        assert_eq!(bass_band_payload(-6, 3), vec![0xFB, 0x05, 0xFA, 0x03]);
+    }
+
+    #[test]
+    fn parse_flag_u8_forms() {
+        assert_eq!(parse_flag_u8(&[0x00, 0x1E]), Some(30));
+        assert_eq!(parse_flag_u8(&[0x00, 0x00]), Some(0));
+        assert_eq!(parse_flag_u8(&[0x01, 0x1E]), None); // status != 0
+        assert_eq!(parse_flag_u8(&[0x00]), None); // short
+        assert_eq!(parse_flag_u8(&[]), None);
+    }
+
+    #[test]
+    fn parse_bass_status_forms() {
+        // [status, count, (band, level s8)...]
+        assert_eq!(
+            parse_bass_status(&[0x00, 0x03, 0x01, 0x02, 0x02, 0xFD, 0x03, 0xF9]),
+            Some(vec![(1, 2), (2, -3), (3, -7)])
+        );
+        // single band
+        assert_eq!(parse_bass_status(&[0x00, 0x01, 0x02, 0xFB]), Some(vec![(2, -5)]));
+        // without status byte (push form)
+        assert_eq!(
+            parse_bass_status(&[0x02, 0x01, 0x05, 0x02, 0xFB]),
+            Some(vec![(1, 5), (2, -5)])
+        );
+        // garbage: bad band / count mismatch / too short / empty
+        assert_eq!(parse_bass_status(&[0x00, 0x01, 0x07, 0x02]), None);
+        assert_eq!(parse_bass_status(&[0x00, 0x02, 0x01, 0x02]), None);
+        assert_eq!(parse_bass_status(&[0x00]), None);
+        assert_eq!(parse_bass_status(&[]), None);
+    }
+
+    #[test]
+    fn gestures_table_byte_exact() {
+        // 0x8108 reply: [status, count, count×4] — exact length required.
+        let p = [0x00, 0x02, 0x01, 0x01, 0x02, 0x01, 0x02, 0x06, 0x04, 0x11];
+        assert_eq!(
+            parse_gestures(&p),
+            Some(vec![(1, 1, 2, 1), (2, 6, 4, 0x11)])
+        );
+        assert_eq!(parse_gestures(&[0x00]), None); // too short
+        assert_eq!(parse_gestures(&[0x01, 0x00]), None); // non-zero status
+        assert_eq!(parse_gestures(&[0x00, 0x02, 0x01, 0x01, 0x02, 0x01]), None); // truncated
+        assert_eq!(parse_gestures(&[0x00, 0x00]), Some(vec![])); // empty table
+        // 0x0401 write payload: [count, records...] — inverse of the parse.
+        let table = vec![(1u8, 1u8, 2u8, 1u8), (2, 6, 4, 0x11)];
+        assert_eq!(
+            gestures_write_payload(&table),
+            vec![0x02, 0x01, 0x01, 0x02, 0x01, 0x02, 0x06, 0x04, 0x11]
+        );
+        assert_eq!(gestures_write_payload(&[]), vec![0x00]);
+        // Round trip: parse(status ++ write(table)) == table.
+        let mut wire = vec![0x00];
+        wire.extend_from_slice(&gestures_write_payload(&table));
+        assert_eq!(parse_gestures(&wire), Some(table));
+    }
+
+    #[test]
+    fn custom_eq_byte_exact() {
+        // 0x0418 add: [01, min=-6(0xFA), max=6, eqId 4, nameLen 2, "EQ",
+        // freqNum 2, (62 LE, 0), (16000 LE, -3=0xFD)]
+        let bands = [(62u16, 0i8), (16000, -3)];
+        assert_eq!(
+            custom_eq_write_payload(0x01, -6, 6, 4, "EQ", &bands),
+            vec![
+                0x01, 0xFA, 0x06, 0x04, 0x02, b'E', b'Q',
+                0x02, 0x3E, 0x00, 0x00, 0x80, 0x3E, 0xFD,
+            ]
+        );
+        // Delete shape: act 03, empty name/bands.
+        assert_eq!(
+            custom_eq_write_payload(0x03, -6, 6, 4, "", &[]),
+            vec![0x03, 0xFA, 0x06, 0x04, 0x00, 0x00]
+        );
+        // 0x8122 list: two records (second with an empty band list).
+        let list = [
+            0x00,
+            0x01, 0xFA, 0x06, 0x04, 0x02, b'E', b'Q', 0x02, 0x3E, 0x00, 0x00, 0x80, 0x3E, 0xFD,
+            0x00, 0xFA, 0x06, 0x05, 0x04, b'a', b'b', b'c', b'd', 0x00,
+        ];
+        assert_eq!(
+            parse_custom_eq_list(&list),
+            Some(vec![
+                CustomEq {
+                    is_select: true,
+                    min: -6,
+                    max: 6,
+                    eq_id: 4,
+                    name: "EQ".into(),
+                    bands: vec![(62, 0), (16000, -3)],
+                },
+                CustomEq {
+                    is_select: false,
+                    min: -6,
+                    max: 6,
+                    eq_id: 5,
+                    name: "abcd".into(),
+                    bands: vec![],
+                },
+            ])
+        );
+        assert_eq!(parse_custom_eq_list(&[0x00]), Some(vec![])); // empty list
+        assert_eq!(parse_custom_eq_list(&[]), None); // no status byte
+        assert_eq!(parse_custom_eq_list(&[0x01]), None); // non-zero status
+        // Truncated record → parsed prefix, no panic.
+        assert_eq!(parse_custom_eq_list(&[0x00, 0x01, 0xFA, 0x06, 0x04]), Some(vec![]));
     }
 
     #[test]
