@@ -410,8 +410,18 @@ impl Core {
                 }
             }
             0x0506 => {
-                // custom EQ push: layout not documented — hex-log only.
+                // custom EQ push: `[count, EqInfo×]` (device-confirmed
+                // 2026-12-12) — merge the parsed records into the list:
+                // replace by eqId, else append. Raw hex always to stderr.
                 eprintln!("[budgui] 0x0506 push (custom EQ): [{}]", codec::hex(payload));
+                if let Some(recs) = codec::parse_custom_eq_push(payload) {
+                    for rec in recs {
+                        match st.custom_eqs.iter().position(|e| e.eq_id == rec.eq_id) {
+                            Some(i) => st.custom_eqs[i] = rec,
+                            None => st.custom_eqs.push(rec),
+                        }
+                    }
+                }
             }
             _ => {}
         }
@@ -1192,6 +1202,12 @@ pub fn task_set_anc(core: Arc<Core>, events: Sender<UiEvent>, mask: u8) {
                          наушники отбросили значение"
                             .into(),
                     );
+                    // persistent visible error near ANC (cosmetic fix): the
+                    // device ACKed but did not apply — usually buds not in ears.
+                    core.state.lock().unwrap().anc_error = Some(format!(
+                        "ANC не применён: наушники отбросили значение (текущий: {new_s}) — \
+                         вероятно, не в ушах"
+                    ));
                 }
                 core.state.lock().unwrap().anc_mask = new;
             }

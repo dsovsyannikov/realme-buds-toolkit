@@ -419,49 +419,91 @@ pub struct CustomEq {
     pub bands: Vec<(u16, i8)>, // (freq Hz, gain dB)
 }
 
-/// 0x8122 reply: `[status, EqInfo...]` — variable-length records parsed in sequence
-/// until the payload ends; a record that does not fit stops the loop (the parsed
-/// prefix is still returned). `[status]` alone → `Some(vec![])` (empty list).
-pub fn parse_custom_eq_list(payload: &[u8]) -> Option<Vec<CustomEq>> {
-    if payload.is_empty() || payload[0] != 0 {
+/// Parses one 0x8122 EqInfo record at position `i`; returns the record and the
+/// index after it, or `None` when the record does not fit the payload.
+fn parse_eq_info_at(payload: &[u8], i: usize) -> Option<(CustomEq, usize)> {
+    // Fixed part is isSelect..freqNum = 6 bytes (name may be empty).
+    if i + 6 > payload.len() {
         return None;
     }
-    let mut out = Vec::new();
-    let mut i = 1;
-    while i < payload.len() {
-        // Fixed part is isSelect..freqNum = 6 bytes (name may be empty).
-        if i + 6 > payload.len() {
-            break;
-        }
-        let name_len = payload[i + 4] as usize;
-        if i + 6 + name_len > payload.len() {
-            break;
-        }
-        let name = String::from_utf8_lossy(&payload[i + 5..i + 5 + name_len]).into_owned();
-        let freq_num = payload[i + 5 + name_len] as usize;
-        let mut j = i + 6 + name_len;
-        if j + 3 * freq_num > payload.len() {
-            break;
-        }
-        let mut bands = Vec::with_capacity(freq_num);
-        for _ in 0..freq_num {
-            bands.push((
-                u16::from_le_bytes([payload[j], payload[j + 1]]),
-                payload[j + 2] as i8,
-            ));
-            j += 3;
-        }
-        out.push(CustomEq {
+    let name_len = payload[i + 4] as usize;
+    if i + 6 + name_len > payload.len() {
+        return None;
+    }
+    let name = String::from_utf8_lossy(&payload[i + 5..i + 5 + name_len]).into_owned();
+    let freq_num = payload[i + 5 + name_len] as usize;
+    let mut j = i + 6 + name_len;
+    if j + 3 * freq_num > payload.len() {
+        return None;
+    }
+    let mut bands = Vec::with_capacity(freq_num);
+    for _ in 0..freq_num {
+        bands.push((
+            u16::from_le_bytes([payload[j], payload[j + 1]]),
+            payload[j + 2] as i8,
+        ));
+        j += 3;
+    }
+    Some((
+        CustomEq {
             is_select: payload[i] != 0,
             min: payload[i + 1] as i8,
             max: payload[i + 2] as i8,
             eq_id: payload[i + 3],
             name,
             bands,
-        });
-        i = j;
+        },
+        j,
+    ))
+}
+
+/// 0x8122 reply: `[status, count, count×EqInfo]` — device-confirmed layout
+/// (live capture 2026-12-12: `00 01 01 fa 06 04 08 <name> 06 <bands>`). Records
+/// that do not fit stop the loop (the parsed prefix is still returned).
+/// `[status, count=0]` → `Some(vec![])` (empty list).
+pub fn parse_custom_eq_list(payload: &[u8]) -> Option<Vec<CustomEq>> {
+    if payload.len() < 2 || payload[0] != 0 {
+        return None;
+    }
+    let count = payload[1] as usize;
+    let mut out = Vec::new();
+    let mut i = 2;
+    for _ in 0..count {
+        match parse_eq_info_at(payload, i) {
+            Some((rec, next)) => {
+                out.push(rec);
+                i = next;
+            }
+            None => break,
+        }
     }
     Some(out)
+}
+
+/// 0x0506 custom-EQ push: `[count, EqInfo×]` — push form without the status
+/// byte (live capture 2026-12-12: `01 01 fa 06 04 08 <name+bands>` = count 1
+/// plus one record). `None` when nothing parses.
+pub fn parse_custom_eq_push(payload: &[u8]) -> Option<Vec<CustomEq>> {
+    if payload.is_empty() {
+        return None;
+    }
+    let count = payload[0] as usize;
+    let mut out = Vec::new();
+    let mut i = 1;
+    for _ in 0..count {
+        match parse_eq_info_at(payload, i) {
+            Some((rec, next)) => {
+                out.push(rec);
+                i = next;
+            }
+            None => break,
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
 }
 
 /// 0x0418 setEqInfo payload: `[act, min, max, eqId, nameLen, name, freqNum,
@@ -867,9 +909,10 @@ mod tests {
             custom_eq_write_payload(0x03, -6, 6, 4, "", &[]),
             vec![0x03, 0xFA, 0x06, 0x04, 0x00, 0x00]
         );
-        // 0x8122 list: two records (second with an empty band list).
+        // 0x8122 list: [status, count, rec1, rec2] (second record: empty bands).
         let list = [
             0x00,
+            0x02,
             0x01, 0xFA, 0x06, 0x04, 0x02, b'E', b'Q', 0x02, 0x3E, 0x00, 0x00, 0x80, 0x3E, 0xFD,
             0x00, 0xFA, 0x06, 0x05, 0x04, b'a', b'b', b'c', b'd', 0x00,
         ];
@@ -894,11 +937,36 @@ mod tests {
                 },
             ])
         );
-        assert_eq!(parse_custom_eq_list(&[0x00]), Some(vec![])); // empty list
+        assert_eq!(parse_custom_eq_list(&[0x00]), None); // no count byte
         assert_eq!(parse_custom_eq_list(&[]), None); // no status byte
         assert_eq!(parse_custom_eq_list(&[0x01]), None); // non-zero status
         // Truncated record → parsed prefix, no panic.
         assert_eq!(parse_custom_eq_list(&[0x00, 0x01, 0xFA, 0x06, 0x04]), Some(vec![]));
+        // Device-confirmed 0x0122 capture (live, 2026-12-12): [status, count,
+        // record: isSelect, min=fa(-6), max=06, eqId 4, nameLen 8, «Тест» UTF-8,
+        // freqNum 6, 6×(freq u16 LE, gain i8)] — all gains 0.
+        let real = [
+            0x00, 0x01,
+            0x01, 0xFA, 0x06, 0x04, 0x08,
+            0xD0, 0xA2, 0xD0, 0xB5, 0xD1, 0x81, 0xD1, 0x82,
+            0x06,
+            0x3E, 0x00, 0x00, 0xFA, 0x00, 0x00, 0xE8, 0x03, 0x00,
+            0xA0, 0x0F, 0x00, 0x40, 0x1F, 0x00, 0x80, 0x3E, 0x00,
+        ];
+        let test_eq = CustomEq {
+            is_select: true,
+            min: -6,
+            max: 6,
+            eq_id: 4,
+            name: "Тест".into(),
+            bands: vec![(62, 0), (250, 0), (1000, 0), (4000, 0), (8000, 0), (16000, 0)],
+        };
+        assert_eq!(parse_custom_eq_list(&real), Some(vec![test_eq.clone()]));
+        // 0x0506 push: same record without the status byte (leading 01 = count).
+        let push: Vec<u8> = real[1..].to_vec();
+        assert_eq!(parse_custom_eq_push(&push), Some(vec![test_eq]));
+        assert_eq!(parse_custom_eq_push(&[]), None);
+        assert_eq!(parse_custom_eq_list(&[0x00, 0x00]), Some(vec![])); // empty list
     }
 
     #[test]

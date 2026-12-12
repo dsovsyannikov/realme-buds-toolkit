@@ -1428,9 +1428,6 @@ impl BudApp {
                                 .color(DIM)
                                 .small(),
                         );
-                        if st.auto_off.is_none() {
-                            ui.label(egui::RichText::new("(нет ответа)").color(DIM).small());
-                        }
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.add_enabled(
