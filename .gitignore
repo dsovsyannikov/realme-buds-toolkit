@@ -1,0 +1,21 @@
+# Build artifacts
+target/
+budgui/target/
+
+# Python
+__pycache__/
+*.pyc
+
+# RE work: decompiled APK + proprietary binaries + toolchains
+jadx-out/
+apk/
+tools/jre/
+tools/jadx/
+tools/handle/
+tools/quickbuds/
+
+# Working files
+tmp/
+uptodown_search.html
+*.log
+*.zip
