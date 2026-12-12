@@ -323,27 +323,50 @@ pub fn parse_flag_u8(payload: &[u8]) -> Option<u8> {
     }
 }
 
-/// Bass engine status (0x0124/0x012C reply, 0x0508 push): `[status, count,
-/// (band 1-3, level s8)...]`. The byte layout is not documented (APK
-/// BassEngineInfo differs) — conservative parse; callers log the raw hex to
-/// stderr so the exchange can be verified on a real device. Tolerates a
-/// missing status byte (push form).
+/// Bass engine status (0x0124/0x012C reply, 0x0508 push). Device-confirmed
+/// 0x012C record (live capture 2026-12-12): `[0xFB, 0x05, level i8, band u8]` —
+/// e.g. `00 03 fb 05 00 01 fb 05 00 02 fb 05 00 03` (three flat bands).
+/// A tolerant fallback keeps the older pair form `[band u8, level i8]` for
+/// records without the fb 05 prefix. A missing status byte is tolerated
+/// (push form). Returns (band, level) pairs.
 pub fn parse_bass_status(payload: &[u8]) -> Option<Vec<(u8, i8)>> {
     if payload.is_empty() {
         return None;
     }
     let body = if payload[0] == 0 { &payload[1..] } else { payload };
-    if body.len() < 3 {
+    if body.is_empty() {
         return None;
     }
     let count = body[0] as usize;
-    if count < 1 || count > 8 || 1 + 2 * count != body.len() {
+    if count < 1 || count > 8 {
         return None;
     }
-    let out: Vec<(u8, i8)> = (0..count)
-        .map(|i| (body[1 + 2 * i], body[2 + 2 * i] as i8))
-        .collect();
-    if out.iter().all(|(b, _)| (1..=3).contains(b)) {
+    let mut out = Vec::with_capacity(count);
+    let mut i = 1;
+    while i < body.len() && out.len() < count {
+        if body[i] == 0xFB && i + 3 < body.len() && body[i + 1] == 0x05 {
+            // confirmed form: [fb 05, level i8, band u8]
+            let level = body[i + 2] as i8;
+            let band = body[i + 3];
+            if !(1..=3).contains(&band) {
+                return None;
+            }
+            out.push((band, level));
+            i += 4;
+        } else if i + 1 < body.len() {
+            // tolerant fallback: pair form [band u8, level i8]
+            let band = body[i];
+            let level = body[i + 1] as i8;
+            if !(1..=3).contains(&band) {
+                return None;
+            }
+            out.push((band, level));
+            i += 2;
+        } else {
+            return None;
+        }
+    }
+    if out.len() == count {
         Some(out)
     } else {
         None
@@ -781,6 +804,19 @@ mod tests {
         assert_eq!(
             parse_bass_status(&[0x02, 0x01, 0x05, 0x02, 0xFB]),
             Some(vec![(1, 5), (2, -5)])
+        );
+        // device-confirmed 0x012C capture (live, 2026-12-12): [status, count,
+        // (fb 05, level s8, band u8)×] — three flat bands
+        assert_eq!(
+            parse_bass_status(&[
+                0x00, 0x03, 0xFB, 0x05, 0x00, 0x01, 0xFB, 0x05, 0x00, 0x02, 0xFB, 0x05, 0x00, 0x03
+            ]),
+            Some(vec![(1, 0), (2, 0), (3, 0)])
+        );
+        // confirmed form with non-zero levels
+        assert_eq!(
+            parse_bass_status(&[0x00, 0x02, 0xFB, 0x05, 0xFD, 0x01, 0xFB, 0x05, 0x03, 0x02]),
+            Some(vec![(1, -3), (2, 3)])
         );
         // garbage: bad band / count mismatch / too short / empty
         assert_eq!(parse_bass_status(&[0x00, 0x01, 0x07, 0x02]), None);

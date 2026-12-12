@@ -185,6 +185,54 @@ pub struct BudApp {
     frame_log_autoscroll: bool,
 }
 
+/// Vertical fader — egui 0.38 has no vertical slider, so this compact
+/// graphic-EQ column is drawn manually: allocate_rect + interact; press/drag
+/// maps pointer y → value (top = +6 dB, bottom = -6 dB, integer steps).
+/// Returns `true` on drag release so the caller can commit the write; a plain
+/// click only sets the value locally. `enabled=false` draws but ignores input.
+fn vertical_fader(ui: &mut egui::Ui, value: &mut i8, label: &str, enabled: bool) -> bool {
+    const W: f32 = 26.0;
+    const H: f32 = 96.0;
+    const PAD: f32 = 7.0;
+    let rect = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(W, H));
+    let response = ui.allocate_rect(rect, egui::Sense::drag());
+    if enabled && (response.dragged() || response.clicked()) {
+        if let Some(pointer) = response.interact_pointer_pos() {
+            let travel = rect.height() - 2.0 * PAD;
+            let t = ((rect.bottom() - PAD - pointer.y) / travel).clamp(0.0, 1.0);
+            *value = (t * 12.0 - 6.0).round() as i8;
+        }
+    }
+    let painter = ui.painter_at(rect);
+    let cx = rect.center().x;
+    let top = rect.top() + PAD;
+    let bottom = rect.bottom() - PAD;
+    let mid_y = (top + bottom) / 2.0; // 0 dB line
+    painter.rect_filled(
+        egui::Rect::from_center_size(egui::pos2(cx, mid_y), egui::vec2(3.0, bottom - top)),
+        egui::CornerRadius::same(2),
+        egui::Color32::from_gray(72),
+    );
+    painter.line_segment(
+        [egui::pos2(cx - 5.0, mid_y), egui::pos2(cx + 5.0, mid_y)],
+        egui::Stroke::new(1.0, egui::Color32::from_gray(120)),
+    );
+    let t = (*value as f32 + 6.0) / 12.0;
+    let yv = bottom - t * (bottom - top);
+    painter.rect_filled(
+        egui::Rect::from_min_max(
+            egui::pos2(cx - 1.5, yv.min(mid_y)),
+            egui::pos2(cx + 1.5, yv.max(mid_y)),
+        ),
+        egui::CornerRadius::same(1),
+        ACCENT,
+    );
+    painter.circle_filled(egui::pos2(cx, yv), 5.5, egui::Color32::WHITE);
+    let released = response.drag_stopped();
+    response.on_hover_text(format!("{label}: {value:+} дБ"));
+    released
+}
+
 /// Watchdog budget (hole c): worst-case write task ≈ 8.3 s (three 2 s request
 /// timeouts + 0.3 s sleep + readback); beyond this TaskDone was lost.
 const STALE_PENDING: Duration = Duration::from_secs(10);
@@ -1067,26 +1115,48 @@ impl BudApp {
                     self.custom_eq_bands = [0; 6];
                 }
             });
-            ui.horizontal_wrapped(|ui| {
+            // Vertical faders (user request: the frequency bars must be
+            // vertical): one compact row of 6 columns — classic graphic-EQ
+            // look. Drag maps y → gain; on drag release the selected preset is
+            // written (0x0418 act 02 save). A new (unselected) preset is
+            // written by «Сохранить» (act 01 add) — otherwise every release
+            // would add another preset.
+            let write_target = self
+                .custom_eq_sel
+                .and_then(|i| st.custom_eqs.get(i))
+                .map(|e| (e.eq_id, e.name.clone()));
+            let faders_enabled = self.custom_eq_pending.is_none() && !st.busy;
+            ui.horizontal(|ui| {
                 for i in 0..6usize {
-                    let freq = codec::CUSTOM_EQ_FREQS[i];
-                    let label = if freq >= 1000 {
-                        format!("{} кГц", freq / 1000)
-                    } else {
-                        format!("{freq} Гц")
-                    };
-                    ui.add_enabled(
-                        self.custom_eq_pending.is_none() && !st.busy,
-                        |ui: &mut egui::Ui| {
-                            ui.add(
-                                egui::Slider::new(&mut self.custom_eq_bands[i], -6..=6)
-                                    .text(label.as_str()),
-                            )
-                            .on_hover_text(
-                                "Усиление полосы, ±6 дБ; запись: команда 0x0418 («Сохранить»)",
-                            )
-                        },
-                    );
+                    ui.vertical(|ui| {
+                        let freq = codec::CUSTOM_EQ_FREQS[i];
+                        let label = if freq >= 1000 {
+                            format!("{}k", freq / 1000)
+                        } else {
+                            format!("{freq}")
+                        };
+                        let released =
+                            vertical_fader(ui, &mut self.custom_eq_bands[i], &label, faders_enabled);
+                        ui.label(egui::RichText::new(label).color(DIM).small());
+                        if released && faders_enabled {
+                            if let Some((eq_id, name)) = write_target.as_ref() {
+                                let eq_id = *eq_id;
+                                let name = name.clone();
+                                let bands: Vec<(u16, i8)> = codec::CUSTOM_EQ_FREQS
+                                    .iter()
+                                    .zip(self.custom_eq_bands.iter())
+                                    .map(|(&f, &g)| (f, g))
+                                    .collect();
+                                if self.spawn_task(move |core, tx| {
+                                    session::task_custom_eq(core, tx, 0x02, eq_id, name, bands)
+                                }) {
+                                    self.custom_eq_pending = Some(true);
+                                    self.custom_eq_pending_at = Some(Instant::now());
+                                    eprintln!("[budgui] custom EQ fader write pending: eqId {eq_id} band {i}");
+                                }
+                            }
+                        }
+                    });
                 }
             });
             ui.add_space(2.0);
