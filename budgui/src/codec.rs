@@ -809,6 +809,15 @@ mod tests {
         f.push(0x02);
         f.extend_from_slice(&120u32.to_le_bytes());
         assert_eq!(parse_use_time(&f), vec![(1, 60), (2, 120)]);
+        // 0x8128 query reply (live capture 2026-12-12): [status, count, records],
+        // time в МИНУТАХ: 3852 (L), 3557 (R), 0 (case).
+        let qr = [
+            0x00, 0x03,
+            0x01, 0x0C, 0x0F, 0x00, 0x00,
+            0x02, 0xE5, 0x0D, 0x00, 0x00,
+            0x03, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(parse_use_time(&qr), vec![(1, 3852), (2, 3557), (3, 0)]);
         // garbage: bad devType / short / empty
         assert!(parse_use_time(&[0x01, 0x07, 0, 0, 0, 0]).is_empty());
         assert!(parse_use_time(&[0x01, 0x02]).is_empty());

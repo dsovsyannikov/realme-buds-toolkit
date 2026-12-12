@@ -760,6 +760,23 @@ fn parse_switches_reply(st: &mut DeviceState, p: &[u8]) {
     st.switches = map;
 }
 
+/// 0x8128 query reply: `[status, count, count×(devType, time u32 LE в МИНУТАХ)]`.
+/// Map хранит секунды (fmt_use_time ждёт секунды) → ×60 при приёме. Путь push
+/// 0x050E наполняет map как прежде — не трогаем.
+fn parse_use_time_reply(st: &mut DeviceState, p: &[u8]) {
+    if p.is_empty() || p[0] != 0 {
+        return;
+    }
+    let recs = codec::parse_use_time(p);
+    if recs.is_empty() {
+        return;
+    }
+    st.use_time.clear();
+    for (dev, t) in recs {
+        st.use_time.insert(dev, t.saturating_mul(60));
+    }
+}
+
 /// Read one switch via 0x010D [01, id] -> value or None.
 fn read_switch(core: &Arc<Core>, id: u8) -> Option<u8> {
     let (_, p) = core.request(0x010D, &[0x01, id], DEFAULT_TIMEOUT).ok()?;
@@ -1008,6 +1025,7 @@ fn run_init(core: &Arc<Core>, events: &Sender<UiEvent>) -> Result<(), SessionErr
             st.auto_off = Some(m);
         }
     })?;
+    read_step(core, 0x0128, &[], "время использования", parse_use_time_reply)?;
     match core.request(0x012A, &[], Duration::from_millis(1200)) {
         Ok((_, p)) => {
             if !p.is_empty() && p[0] == 0 && p.len() >= 2 {
@@ -1034,7 +1052,7 @@ pub fn task_refresh_all(core: Arc<Core>, events: Sender<UiEvent>) {
             body
         };
         let mut failed = 0;
-        let steps: [(&str, u16, Vec<u8>); 10] = [
+        let steps: [(&str, u16, Vec<u8>); 11] = [
             ("батарея", 0x0106, vec![]),
             ("ANC", 0x010C, vec![0x01, 0x01]),
             ("EQ", 0x010F, vec![]),
@@ -1045,6 +1063,7 @@ pub fn task_refresh_all(core: Arc<Core>, events: Sender<UiEvent>) {
             ("автоотключение", 0x0111, vec![]),
             ("жесты", 0x0108, vec![]),
             ("свой EQ", 0x0122, vec![]),
+            ("время использования", 0x0128, vec![]),
         ];
         for (name, cmd, payload) in steps {
             let r = read_step(
@@ -1101,6 +1120,7 @@ pub fn task_refresh_all(core: Arc<Core>, events: Sender<UiEvent>) {
                             st.custom_eqs = list;
                         }
                     }
+                    0x0128 => parse_use_time_reply(st, p),
                     _ => {}
                 },
             );

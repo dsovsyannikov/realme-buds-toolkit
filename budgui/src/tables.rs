@@ -496,6 +496,9 @@ mod tests {
         assert_eq!(fmt_use_time(4980), "1:23");
         assert_eq!(fmt_use_time(3599), "0:59");
         assert_eq!(fmt_use_time(7385), "2:03");
+        // 0x0128 минуты → ×60 при приёме (map хранит секунды): «64:12»/«59:17»
+        assert_eq!(fmt_use_time(3852 * 60), "64:12");
+        assert_eq!(fmt_use_time(3557 * 60), "59:17");
         // > 10^7 → treated as minutes
         assert!(fmt_use_time(10_000_001).starts_with("1666"));
     }
