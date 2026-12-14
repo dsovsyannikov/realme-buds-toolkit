@@ -7,6 +7,8 @@
 //!                              no-op write round-trips -> disconnect, print, exit
 //!   budgui --list-ports        print available serial ports and exit
 
+#![windows_subsystem = "windows"]
+
 mod app;
 mod codec;
 mod ports;
